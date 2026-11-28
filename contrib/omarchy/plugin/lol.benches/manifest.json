@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "lol.benches",
+  "name": "Bancadas dos Agentes",
+  "version": "2.0.0",
+  "author": "LucasOL",
+  "license": "MIT",
+  "description": "Painel nativo de observabilidade e controle das bancadas agent-bench v2 (Station 8 + missões + perfis)",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Bancadas",
+    "description": "Mostra bancadas ativas, missões no cofre, modo (agente/coop/humano) e acesso em 1 clique",
+    "category": "Workflow",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

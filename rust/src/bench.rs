@@ -1,0 +1,1472 @@
+use crate::config::{
+    BenchConfig, CDP_PORT_BASE, EPHEMERAL_MARK, Paths, VAULT, atomic_write_private,
+    ensure_private_dir, now_brt_iso, unix_now, validate_name,
+};
+use crate::control::{
+    FileLock, acquire_control, bench_rpc, claim_owner, last_activity, load_owner, mode_of,
+    systemd_env, touch_activity, views_rpc,
+};
+use crate::fila;
+use crate::gpu::{NVIDIA_ENV_KEYS, chromium_gpu_env, detect_integrated_gpu};
+use crate::hypr;
+use crate::profiles::{ProfileCatalog, provide_bench_profile};
+use anyhow::{Context, Result, anyhow, bail};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::UnixListener;
+
+pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const DROP_ENV: &[&str] = &[
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "WAYLAND_SOCKET",
+    "XAUTHORITY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_STARTER_ADDRESS",
+    "DBUS_STARTER_BUS_TYPE",
+    "AT_SPI_BUS_ADDRESS",
+    "SESSION_MANAGER",
+    "XDG_SESSION_ID",
+    "DESKTOP_STARTUP_ID",
+];
+
+const BENCH_ENV_KEYS: &[&str] = &[
+    "AGENT_BENCH_NAME",
+    "DISPLAY",
+    "XAUTHORITY",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "GDK_BACKEND",
+    "QT_QPA_PLATFORM",
+    "GTK_USE_PORTAL",
+    "LIBGL_ALWAYS_SOFTWARE",
+];
+
+const LOG_ROTATE_BYTES: u64 = 2_000_000;
+
+pub fn bench_service(name: &str) -> Result<String> {
+    Ok(format!("agent-bench@{}.service", validate_name(name)?))
+}
+
+fn rotate_log_if_large(path: &Path) {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() >= LOG_ROTATE_BYTES
+    {
+        let backup = path.with_file_name(format!(
+            "{}.1",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("log")
+        ));
+        let _ = fs::rename(path, backup);
+    }
+}
+
+/// Entry point of `agent-bench@.service`: prepares isolated XDG dirs, detects integrated GPU,
+/// strips host Wayland/NVIDIA env vars, and execs `dbus-run-session -- agent-bench _serve NAME`.
+pub fn boot(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
+    let name = validate_name(name)?;
+    let rt = paths.bench_runtime(&name);
+    let st = paths.bench_state(&name);
+    for dir in [
+        rt.clone(),
+        st.clone(),
+        rt.join("run"),
+        st.join("config"),
+        st.join("cache"),
+        st.join("data"),
+        st.join("state"),
+    ] {
+        ensure_private_dir(&dir)?;
+    }
+
+    let render = detect_integrated_gpu();
+    let live_monitors: Vec<(String, u32, u32, String)> = hypr::monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, m.width, m.height, m.description))
+        .collect();
+    let layout = crate::config::resolve_layout(paths, cfg, &live_monitors);
+    let scale = hypr::browser_scale(&layout.workspaces);
+
+    let exe = env::current_exe().context("localizando binário agent-bench")?;
+    let mut cmd = Command::new("/usr/bin/dbus-run-session");
+    cmd.arg("--").arg(&exe).arg("_serve").arg(&name);
+    for key in DROP_ENV {
+        cmd.env_remove(key);
+    }
+    for key in NVIDIA_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    if let Some(sc) = scale {
+        cmd.env("AGENT_BENCH_BROWSER_SCALE", sc.to_string());
+    }
+    cmd.env("AGENT_BENCH_NAME", &name)
+        .env("AGENT_BENCH_RENDER_NODE", &render.render_node)
+        .env("AGENT_BENCH_RENDER_DRIVER", &render.driver)
+        .env("XDG_RUNTIME_DIR", rt.join("run"))
+        .env("XDG_CONFIG_HOME", st.join("config"))
+        .env("XDG_CACHE_HOME", st.join("cache"))
+        .env("XDG_DATA_HOME", st.join("data"))
+        .env("XDG_STATE_HOME", st.join("state"))
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_CURRENT_DESKTOP", "Openbox")
+        .env("GDK_BACKEND", "x11")
+        .env("QT_QPA_PLATFORM", "xcb")
+        .env("GTK_USE_PORTAL", "0")
+        .env(
+            "LIBGL_ALWAYS_SOFTWARE",
+            if render.render_node.is_empty() { "1" } else { "0" },
+        )
+        .env("ATSPI_DBUS_IMPLEMENTATION", "dbus-daemon");
+
+    let err = cmd.exec();
+    Err(anyhow!("exec dbus-run-session falhou: {err}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CgroupTasks {
+    pub current: u64,
+    pub max: Option<u64>,
+}
+
+pub fn cgroup_tasks_self() -> Option<CgroupTasks> {
+    let raw = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))?
+        .trim_start_matches('/');
+    let base = Path::new("/sys/fs/cgroup").join(rel);
+    let current = fs::read_to_string(base.join("pids.current"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let max_raw = fs::read_to_string(base.join("pids.max")).ok()?;
+    let max = if max_raw.trim() == "max" {
+        None
+    } else {
+        max_raw.trim().parse().ok()
+    };
+    Some(CgroupTasks { current, max })
+}
+
+struct ServeState {
+    name: String,
+    display: String,
+    geometry: String,
+    server_pid: u32,
+    viewer_socket: PathBuf,
+    state_dir: PathBuf,
+    browser_scale: Option<String>,
+    render_driver: String,
+    env_map: BTreeMap<String, String>,
+    human_input_enabled: bool,
+    human_input_confirmed: bool,
+}
+
+/// Long-running bench controller inside `agent-bench@NAME.service`:
+/// spawns Xvnc + Openbox, serves Unix RPC `control.sock` with zero `xdotool` polling on heartbeats.
+pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
+    let name = validate_name(name)?;
+    let rt = paths.bench_runtime(&name);
+    let st = paths.bench_state(&name);
+    ensure_private_dir(&rt)?;
+    ensure_private_dir(&st)?;
+
+    let log_path = st.join("session.log");
+    rotate_log_if_large(&log_path);
+    let log_file = OpenOptions::new().create(true).append(true).open(&log_path)?;
+
+    // Allocate free X display :80..:200 under display lock.
+    let (display, view_sock, mut xvnc) = {
+        let _dlock = FileLock::exclusive(&paths.runtime_dir.join(".display-lock"))?;
+        let display = (80..200)
+            .find(|n| {
+                !Path::new(&format!("/tmp/.X{n}-lock")).exists()
+                    && !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+            })
+            .map(|n| format!(":{n}"))
+            .ok_or_else(|| anyhow!("Sem display livre para a bancada"))?;
+
+        let auth = rt.join("Xauthority");
+        fs::write(&auth, b"")?;
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o600))?;
+        let mut cookie = [0u8; 16];
+        rand::rng().fill_bytes(&mut cookie);
+        let hex_cookie: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
+        let mut xauth = Command::new("xauth")
+            .args(["-f", &auth.to_string_lossy()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file.try_clone()?))
+            .spawn()
+            .context("executando xauth")?;
+        if let Some(mut stdin) = xauth.stdin.take() {
+            writeln!(stdin, "add {display} MIT-MAGIC-COOKIE-1 {hex_cookie}")?;
+        }
+        let status = xauth.wait()?;
+        if !status.success() {
+            bail!("xauth falhou ao configurar {display}");
+        }
+
+        // SAFETY: single-threaded during startup before tokio spawns worker tasks.
+        unsafe {
+            env::set_var("DISPLAY", &display);
+            env::set_var("XAUTHORITY", &auth);
+        }
+
+        let view_sock = rt.join("view.sock");
+        let _ = fs::remove_file(&view_sock);
+        let render_node = env::var("AGENT_BENCH_RENDER_NODE").unwrap_or_default();
+        let geometry = cfg.geometry.clone();
+        let accept_resize = if cfg.remote_resize { "1" } else { "0" };
+
+        let mut xvnc_cmd = Command::new("Xvnc");
+        xvnc_cmd
+            .args([
+                display.as_str(),
+                "-auth",
+                &auth.to_string_lossy(),
+                "-geometry",
+                &geometry,
+                "-depth",
+                "24",
+                "-nolisten",
+                "tcp",
+                "-rfbport",
+                "-1",
+                "-rfbunixpath",
+                &view_sock.to_string_lossy(),
+                "-rfbunixmode",
+                "384",
+                "-SecurityTypes",
+                "None",
+                "-AlwaysShared",
+                "-AcceptCutText=0",
+                "-SendCutText=0",
+                "-SendPrimary=0",
+                "-SetPrimary=0",
+                "-AcceptKeyEvents=0",
+                "-AcceptPointerEvents=0",
+                &format!("-AcceptSetDesktopSize={accept_resize}"),
+                "-AllowOverride",
+                "AcceptKeyEvents,AcceptPointerEvents",
+                "-desktop",
+                &format!("Bancada dos agentes — {name}"),
+            ])
+            .stdout(Stdio::from(log_file.try_clone()?))
+            .stderr(Stdio::from(log_file.try_clone()?));
+        if !render_node.is_empty() {
+            xvnc_cmd.args(["-rendernode", &render_node]);
+        }
+        let mut xvnc = xvnc_cmd.spawn().context("iniciando Xvnc")?;
+
+        // Wait for Xvnc Unix socket to accept connections (~20-80ms instead of polling xdotool!).
+        let x_num = display.trim_start_matches(':');
+        let x_sock = PathBuf::from(format!("/tmp/.X11-unix/X{x_num}"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Some(code) = xvnc.try_wait()? {
+                bail!("Xvnc encerrou ({code}); consulte {}", log_path.display());
+            }
+            if x_sock.exists() && std::os::unix::net::UnixStream::connect(&x_sock).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if !ready {
+            let _ = xvnc.kill();
+            bail!("Xvnc não ficou pronto em 15s");
+        }
+
+        let _ = Command::new("dbus-update-activation-environment")
+            .args([
+                "DISPLAY",
+                "XAUTHORITY",
+                "XDG_RUNTIME_DIR",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+            ])
+            .stdout(Stdio::from(log_file.try_clone()?))
+            .stderr(Stdio::from(log_file.try_clone()?))
+            .status();
+
+        (display, view_sock, xvnc)
+    };
+
+    // Start Openbox window manager (generate minimal config if none installed).
+    let ob_cfg = ensure_openbox_config(paths)?;
+    let mut wm = Command::new("openbox")
+        .args(["--config-file", &ob_cfg.to_string_lossy()])
+        .stdout(Stdio::from(log_file.try_clone()?))
+        .stderr(Stdio::from(log_file.try_clone()?))
+        .spawn()
+        .context("iniciando openbox")?;
+    let _ = Command::new("xsetroot")
+        .args(["-solid", "#101b29"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let mut env_map = BTreeMap::new();
+    for &k in BENCH_ENV_KEYS {
+        if let Ok(v) = env::var(k) {
+            env_map.insert(k.to_string(), v);
+        }
+    }
+    let owner = load_owner(paths, &name)
+        .map(|o| o.owner)
+        .unwrap_or_else(|| {
+            claim_owner(paths, &name, Some("systemd"))
+                .map(|o| o.owner)
+                .unwrap_or_else(|_| "systemd".into())
+        });
+
+    let render_driver = env::var("AGENT_BENCH_RENDER_DRIVER").unwrap_or_else(|_| "software".into());
+    let browser_scale = env::var("AGENT_BENCH_BROWSER_SCALE").ok();
+
+    let session_json = json!({
+        "name": name,
+        "protocol_version": 2,
+        "engine": "rust",
+        "engine_version": ENGINE_VERSION,
+        "display": display,
+        "geometry": cfg.geometry,
+        "server_pid": xvnc.id(),
+        "browser_scale": browser_scale,
+        "render_driver": render_driver,
+        "viewer_socket": view_sock.to_string_lossy(),
+        "clipboard_bridge": false,
+        "physical_input": false,
+        "state": st.to_string_lossy(),
+        "env": env_map,
+        "owner": owner,
+    });
+    atomic_write_private(
+        &rt.join("session.json"),
+        serde_json::to_string_pretty(&session_json)?.as_bytes(),
+    )?;
+    touch_activity(paths, &name);
+
+    let shared = Arc::new(Mutex::new(ServeState {
+        name: name.clone(),
+        display,
+        geometry: cfg.geometry.clone(),
+        server_pid: xvnc.id(),
+        viewer_socket: view_sock,
+        state_dir: st.clone(),
+        browser_scale,
+        render_driver,
+        env_map,
+        human_input_enabled: false,
+        human_input_confirmed: true,
+    }));
+
+    let control_sock = rt.join("control.sock");
+    let _ = fs::remove_file(&control_sock);
+    let listener = UnixListener::bind(&control_sock)?;
+    fs::set_permissions(&control_sock, fs::Permissions::from_mode(0o600))?;
+
+    let action_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let paths_arc = Arc::new(paths.clone());
+    let log_path_arc = Arc::new(log_path);
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut health = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        tokio::select! {
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+            _ = health.tick() => {
+                if xvnc.try_wait()?.is_some() || wm.try_wait()?.is_some() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let shared_c = Arc::clone(&shared);
+                let action_lock_c = Arc::clone(&action_lock);
+                let paths_c = Arc::clone(&paths_arc);
+                let log_c = Arc::clone(&log_path_arc);
+                tokio::spawn(async move {
+                    handle_serve_client(stream, shared_c, action_lock_c, paths_c, log_c).await;
+                });
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&control_sock);
+    let _ = fs::remove_file(rt.join("session.json"));
+    let _ = wm.kill();
+    let _ = xvnc.kill();
+    Ok(())
+}
+
+async fn handle_serve_client(
+    stream: tokio::net::UnixStream,
+    shared: Arc<Mutex<ServeState>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+    paths: Arc<Paths>,
+    log_path: Arc<PathBuf>,
+) {
+    let (reader, mut writer) = stream.into_split();
+    let mut buf_reader = AsyncBufReader::new(reader);
+    let mut line = String::new();
+    if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(req) => process_serve_req(req, shared, action_lock, paths, log_path).await,
+        Err(e) => json!({ "error": format!("JSON inválido: {e}") }),
+    };
+    let mut out = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec());
+    out.push(b'\n');
+    let _ = writer.write_all(&out).await;
+    let _ = writer.flush().await;
+}
+
+async fn process_serve_req(
+    req: Value,
+    shared: Arc<Mutex<ServeState>>,
+    action_lock: Arc<tokio::sync::Mutex<()>>,
+    paths: Arc<Paths>,
+    log_path: Arc<PathBuf>,
+) -> Value {
+    let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let bench_name = shared.lock().unwrap().name.clone();
+    if action != "status" && action != "ping" {
+        touch_activity(&paths, &bench_name);
+    }
+
+    match action {
+        "ping" => json!({ "ok": true, "name": bench_name, "protocol_version": 2 }),
+        "status" => {
+            // Fast status without spawning `xdotool getdisplaygeometry` on every heartbeat!
+            // Only query xdotool if caller explicitly asks `refresh_geometry: true`.
+            let refresh_geom = req
+                .get("refresh_geometry")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if refresh_geom
+                && let Ok(out) = Command::new("xdotool").arg("getdisplaygeometry").output()
+                && out.status.success()
+            {
+                let parts: Vec<&str> = std::str::from_utf8(&out.stdout)
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .collect();
+                if parts.len() == 2 {
+                    shared.lock().unwrap().geometry = format!("{}x{}", parts[0], parts[1]);
+                }
+            }
+            let st = shared.lock().unwrap();
+            let (mode, _) = mode_of(&paths, &st.name);
+            let owner = load_owner(&paths, &st.name).map(|o| o.owner);
+            json!({
+                "name": st.name,
+                "protocol_version": 2,
+                "engine": "rust",
+                "engine_version": ENGINE_VERSION,
+                "display": st.display,
+                "geometry": st.geometry,
+                "server_pid": st.server_pid,
+                "browser_scale": st.browser_scale,
+                "render_driver": st.render_driver,
+                "viewer_socket": st.viewer_socket.to_string_lossy(),
+                "clipboard_bridge": false,
+                "physical_input": false,
+                "state": st.state_dir.to_string_lossy(),
+                "env": st.env_map,
+                "control_mode": if mode == crate::control::ControlMode::Humano { "humano" } else { "agente" },
+                "mode": mode.as_str(),
+                "coop": mode == crate::control::ControlMode::Coop,
+                "owner": owner,
+                "human_input": {
+                    "enabled": st.human_input_enabled,
+                    "confirmed": st.human_input_confirmed,
+                },
+                "tasks": cgroup_tasks_self(),
+            })
+        }
+        "human-input" => {
+            let _guard = action_lock.lock().await;
+            let enabled = req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let val = if enabled { "1" } else { "0" };
+            let res = tokio::task::spawn_blocking(move || -> Result<()> {
+                let status = Command::new("vncconfig")
+                    .args([
+                        "-set",
+                        &format!("AcceptKeyEvents={val}"),
+                        &format!("AcceptPointerEvents={val}"),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .context("vncconfig não iniciou")?;
+                if !status.success() {
+                    bail!("vncconfig retornou {status}");
+                }
+                for param in ["AcceptKeyEvents", "AcceptPointerEvents"] {
+                    let out = Command::new("vncconfig")
+                        .args(["-get", param])
+                        .output()
+                        .context("vncconfig -get falhou")?;
+                    let got = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+                    let ok = if enabled {
+                        matches!(got.as_str(), "1" | "true" | "on")
+                    } else {
+                        matches!(got.as_str(), "0" | "false" | "off")
+                    };
+                    if !ok {
+                        bail!("Servidor não confirmou a mudança de controle ({param}={got})");
+                    }
+                }
+                Ok(())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(())) => {
+                    let mut st = shared.lock().unwrap();
+                    st.human_input_enabled = enabled;
+                    st.human_input_confirmed = true;
+                    json!({ "human_input": enabled })
+                }
+                Ok(Err(e)) => {
+                    shared.lock().unwrap().human_input_confirmed = false;
+                    json!({ "error": e.to_string() })
+                }
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "clipboard-set" => {
+            let _guard = action_lock.lock().await;
+            let text = req
+                .get("input")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let res = tokio::task::spawn_blocking(move || -> Result<i32> {
+                let mut child = Command::new("xclip")
+                    .args(["-selection", "clipboard", "-in"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin.write_all(text.as_bytes())?;
+                }
+                Ok(child.wait()?.code().unwrap_or(1))
+            })
+            .await;
+            match res {
+                Ok(Ok(rc)) => json!({ "returncode": rc, "stdout": "", "stderr": "" }),
+                Ok(Err(e)) => json!({ "error": e.to_string() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "clipboard-get" => {
+            let res = tokio::task::spawn_blocking(|| {
+                Command::new("xclip")
+                    .args(["-selection", "clipboard", "-out"])
+                    .output()
+            })
+            .await;
+            match res {
+                Ok(Ok(out)) => json!({
+                    "returncode": out.status.code().unwrap_or(1),
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                }),
+                Ok(Err(e)) => json!({ "error": e.to_string() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "screenshot" => {
+            let output = req
+                .get("output")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if output.is_empty() {
+                return json!({ "error": "Informe output para screenshot" });
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                Command::new("import")
+                    .args(["-window", "root", &output])
+                    .output()
+            })
+            .await;
+            match res {
+                Ok(Ok(out)) => json!({
+                    "returncode": out.status.code().unwrap_or(1),
+                    "stdout": String::from_utf8_lossy(&out.stdout),
+                    "stderr": String::from_utf8_lossy(&out.stderr),
+                }),
+                Ok(Err(e)) => json!({ "error": e.to_string() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        "launch" => {
+            let _guard = action_lock.lock().await;
+            let argv: Vec<String> = req
+                .get("argv")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if argv.is_empty() {
+                return json!({ "error": "argv inválido" });
+            }
+            let cwd = req
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| shared.lock().unwrap().state_dir.clone());
+            let extra_env: BTreeMap<String, String> = req
+                .get("env")
+                .and_then(|v| v.as_object())
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let display = shared.lock().unwrap().display.clone();
+            let log_f = OpenOptions::new().create(true).append(true).open(&*log_path);
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]).current_dir(&cwd).stdin(Stdio::null());
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            if let Ok(lf) = log_f {
+                if let Ok(lf2) = lf.try_clone() {
+                    cmd.stdout(Stdio::from(lf)).stderr(Stdio::from(lf2));
+                }
+            }
+            match cmd.spawn() {
+                Ok(child) => json!({
+                    "pid": child.id(),
+                    "display": display,
+                    "name": bench_name,
+                }),
+                Err(e) => json!({ "error": format!("falha ao lançar {}: {e}", argv[0]) }),
+            }
+        }
+        "exec" => {
+            let _guard = action_lock.lock().await;
+            let argv: Vec<String> = req
+                .get("argv")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if argv.is_empty() {
+                return json!({ "error": "argv inválido" });
+            }
+            let cwd = req
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| shared.lock().unwrap().state_dir.clone());
+            let timeout = req
+                .get("timeout")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(60.0)
+                .clamp(1.0, 300.0);
+            let stdin_data = req
+                .get("input")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..])
+                .current_dir(&cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if !stdin_data.is_empty()
+                        && let Some(mut sin) = child.stdin.take()
+                    {
+                        let _ = sin.write_all(stdin_data.as_bytes()).await;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs_f64(timeout),
+                        child.wait_with_output(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(out)) => {
+                            let mut stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+                            let mut stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                            stdout.truncate(500_000);
+                            stderr.truncate(500_000);
+                            json!({
+                                "returncode": out.status.code().unwrap_or(1),
+                                "stdout": stdout,
+                                "stderr": stderr,
+                            })
+                        }
+                        Ok(Err(e)) => json!({ "error": e.to_string() }),
+                        Err(_) => json!({
+                            "error": "Comando excedeu o tempo; processo encerrado dentro da bancada"
+                        }),
+                    }
+                }
+                Err(e) => json!({ "error": format!("falha ao executar {}: {e}", argv[0]) }),
+            }
+        }
+        other => json!({ "error": format!("Ação desconhecida: {other}") }),
+    }
+}
+
+fn ensure_openbox_config(paths: &Paths) -> Result<PathBuf> {
+    if paths.openbox_xml.exists() {
+        return Ok(paths.openbox_xml.clone());
+    }
+    let fallback = paths.config_dir.join("openbox.xml");
+    if !fallback.exists() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <resistance><strength>10</strength><screen_edge_strength>20</screen_edge_strength></resistance>
+  <focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>
+  <desktops><number>1</number><firstdesk>1</firstdesk><names><name>Bancada</name></names></desktops>
+  <placement><policy>Smart</policy><center>yes</center></placement>
+  <keyboard>
+    <keybind key="W-Return"><action name="Execute"><command>xterm -fa monospace -fs 12 -bg '#101b29' -fg '#e8f0f8'</command></action></keybind>
+    <keybind key="A-Tab"><action name="NextWindow"/></keybind>
+    <keybind key="A-F4"><action name="Close"/></keybind>
+  </keyboard>
+  <applications>
+    <application class="Chromium" type="normal"><maximized>true</maximized></application>
+  </applications>
+</openbox_config>
+"#;
+        atomic_write_private(&fallback, xml.as_bytes())?;
+    }
+    Ok(fallback)
+}
+
+pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {
+    let name = validate_name(name)?;
+    let _ = claim_owner(paths, &name, owner);
+    if let Ok(info) = bench_rpc(paths, &name, &json!({ "action": "status" }), 2) {
+        touch_activity(paths, &name);
+        return Ok(info);
+    }
+    let env_vars = systemd_env()?;
+    let service = bench_service(&name)?;
+    let status = Command::new("systemctl")
+        .args(["--user", "start", &service])
+        .env_clear()
+        .envs(env_vars)
+        .status()
+        .context("executando systemctl --user start")?;
+    if !status.success() {
+        bail!("Falha ao iniciar {service} (verifique journalctl --user -u {service})");
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(info) = bench_rpc(paths, &name, &json!({ "action": "status" }), 1) {
+            touch_activity(paths, &name);
+            return Ok(info);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    bail!("Bancada não iniciou em 20s. Verifique journalctl --user -u {service}")
+}
+
+pub fn stop(paths: &Paths, name: &str, preserve_profile: bool) -> Result<()> {
+    let name = validate_name(name)?;
+    let rt = paths.bench_runtime(&name);
+    let marker = rt.join("preserve-profile-on-stop");
+    if preserve_profile && rt.exists() {
+        let _ = fs::write(&marker, b"");
+    }
+    let env_vars = systemd_env()?;
+    let service = bench_service(&name)?;
+    let res = Command::new("systemctl")
+        .args(["--user", "stop", &service])
+        .env_clear()
+        .envs(env_vars)
+        .status();
+    if preserve_profile {
+        let _ = fs::remove_file(&marker);
+    }
+    let status = res?;
+    if !status.success() {
+        bail!("systemctl stop {service} falhou ({status})");
+    }
+    let _ = views_rpc(paths, "refresh", "");
+    Ok(())
+}
+
+/// Fast, single-pass browser validation via `SingletonLock` -> PID -> cgroup v2 -> HTTP `/json/version`.
+/// Avoids scanning all 500+ `/proc` PIDs multiple times per command!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserSnapshot {
+    pub status: String,
+    pub profile: String,
+    pub user_data_dir: String,
+    pub prepared: bool,
+    pub lives_in: Option<String>,
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(rename = "webSocketDebuggerUrl", skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn profile_owner_process(profile: &Path) -> Result<Option<(u32, Option<String>)>> {
+    let lock = profile.join("SingletonLock");
+    let Ok(target) = fs::read_link(&lock) else {
+        return Ok(None);
+    };
+    let target_str = target.to_string_lossy();
+    let Some((host, pid_str)) = target_str.rsplit_once('-') else {
+        bail!("CHROMIUM_LOCALIZACAO_INDETERMINADA: SingletonLock malformado");
+    };
+    let my_host = gethostname();
+    if host != my_host {
+        bail!("CHROMIUM_LOCALIZACAO_INDETERMINADA: lock de outro host ({host})");
+    }
+    let pid: u32 = pid_str
+        .parse()
+        .map_err(|_| anyhow!("CHROMIUM_LOCALIZACAO_INDETERMINADA: PID inválido"))?;
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    if !proc_dir.exists() {
+        return Ok(None); // Stale lock after reboot/crash; Chromium cleans it on launch.
+    }
+    let cmd = fs::read(proc_dir.join("cmdline"))?;
+    let first_arg = cmd
+        .split(|&b| b == 0 || b == b' ')
+        .next()
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .unwrap_or_default();
+    let exe_name = Path::new(&first_arg)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if exe_name != "chromium" && exe_name != "chrome" {
+        bail!("CHROMIUM_LOCALIZACAO_INDETERMINADA: PID do lock não é Chromium");
+    }
+    let cgroup = fs::read_to_string(proc_dir.join("cgroup"))?;
+    let bench = extract_bench_from_cgroup(&cgroup);
+    Ok(Some((pid, bench)))
+}
+
+pub fn extract_bench_from_cgroup(cgroup_text: &str) -> Option<String> {
+    let marker = "agent-bench@";
+    let start = cgroup_text.find(marker)? + marker.len();
+    let rest = &cgroup_text[start..];
+    let end = rest.find(".service")?;
+    let candidate = &rest[..end];
+    if validate_name(candidate).is_ok() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+fn gethostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        return String::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+pub fn http_local_get_json(port: u16, path: &str, method: &str) -> Result<Value> {
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        Duration::from_secs(2),
+    )?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+
+    // Read status line + headers and exact Content-Length / chunked body (never hang on keep-alive!).
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader.read_line(&mut status_line)?;
+    if n == 0 {
+        bail!("HTTP {method} {path} devolveu resposta vazia");
+    }
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        bail!("HTTP {method} {path} falhou: {}", status_line.trim());
+    }
+
+    let mut content_len: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.parse::<usize>() {
+                    content_len = Some(len);
+                }
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+    let body = if let Some(len) = content_len {
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        String::from_utf8(buf)?
+    } else if chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line)? == 0 {
+                break;
+            }
+            let size_hex = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            if chunk_size == 0 {
+                break;
+            }
+            let mut chunk = vec![0u8; chunk_size];
+            reader.read_exact(&mut chunk)?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = String::new();
+            let _ = reader.read_line(&mut crlf);
+        }
+        String::from_utf8(out)?
+    } else {
+        let mut raw = String::new();
+        let _ = reader.read_to_string(&mut raw);
+        raw
+    };
+    Ok(serde_json::from_str(body.trim())?)
+}
+
+pub fn browser_snapshot(paths: &Paths, name: &str) -> BrowserSnapshot {
+    let st = paths.bench_state(name);
+    let profile = st.join("chromium");
+    let mut snap = BrowserSnapshot {
+        status: "fechado".into(),
+        profile: "bancada".into(),
+        user_data_dir: profile.to_string_lossy().into_owned(),
+        prepared: profile.join("Default").is_dir(),
+        lives_in: None,
+        pid: None,
+        port: None,
+        version: None,
+        ws_url: None,
+        browser_url: None,
+        error: None,
+    };
+
+    let owner = match profile_owner_process(&profile) {
+        Ok(o) => o,
+        Err(e) => {
+            snap.status = "bloqueado".into();
+            snap.error = Some(e.to_string());
+            return snap;
+        }
+    };
+    let Some((pid, lives_in_opt)) = owner else {
+        return snap;
+    };
+    let location = lives_in_opt.unwrap_or_else(|| "desktop".into());
+    snap.pid = Some(pid);
+    snap.lives_in = Some(location.clone());
+    if location != name {
+        snap.status = "bloqueado".into();
+        snap.error = Some(format!(
+            "CHROMIUM_FORA_DA_BANCADA: perfil pertence a {location}; solicitado {name}."
+        ));
+        return snap;
+    }
+
+    let endpoint_path = profile.join("DevToolsActivePort");
+    let Ok(text) = fs::read_to_string(&endpoint_path) else {
+        snap.status = "endpoint sem conexão; abra o navegador da bancada".into();
+        return snap;
+    };
+    let mut lines = text.lines();
+    let Some(port) = lines.next().and_then(|l| l.trim().parse::<u16>().ok()) else {
+        snap.status = "endpoint sem conexão; abra o navegador da bancada".into();
+        return snap;
+    };
+    let ws_path = lines.next().unwrap_or("").trim();
+    if !ws_path.starts_with("/devtools/browser/") {
+        snap.status = "endpoint sem conexão; abra o navegador da bancada".into();
+        return snap;
+    }
+    let Ok(version_json) = http_local_get_json(port, "/json/version", "GET") else {
+        snap.status = "endpoint sem conexão; abra o navegador da bancada".into();
+        return snap;
+    };
+    let ws_url = version_json
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !ws_url.ends_with(ws_path) {
+        snap.status = "endpoint sem conexão; abra o navegador da bancada".into();
+        return snap;
+    }
+    snap.status = "conectado".into();
+    snap.port = Some(port);
+    snap.version = version_json
+        .get("Browser")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    snap.ws_url = Some(ws_url);
+    snap.browser_url = Some(format!("http://127.0.0.1:{port}"));
+    snap
+}
+
+pub fn cdp_port_from_info(info: &Value) -> Result<u16> {
+    let display = info
+        .get("display")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let num: u16 = display
+        .strip_prefix(':')
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow!("CDP_PORTA_INDEFINIDA: bancada sem display conhecido"))?;
+    Ok(CDP_PORT_BASE + num)
+}
+
+fn publish_endpoint(state: &Path, port: u16) -> Result<bool> {
+    let profile = state.join("chromium");
+    let version = http_local_get_json(port, "/json/version", "GET")?;
+    let ws_url = version
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let parsed = url::Url::parse(ws_url)?;
+    let path = parsed.path();
+    if !path.starts_with("/devtools/browser/") {
+        return Ok(false);
+    }
+    atomic_write_private(
+        &profile.join("DevToolsActivePort"),
+        format!("{port}\n{path}\n").as_bytes(),
+    )?;
+    Ok(true)
+}
+
+fn extension_args(paths: &Paths, state: &Path) -> Vec<String> {
+    let per_bench = state.join("extensoes");
+    let text = fs::read_to_string(&per_bench)
+        .or_else(|_| fs::read_to_string(paths.config_dir.join("extensoes-padrao")))
+        .or_else(|_| fs::read_to_string(paths.home.join(".agents/desktop/extensoes-padrao")))
+        .unwrap_or_default();
+    let dirs: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.contains(','))
+        .filter(|d| Path::new(d).join("manifest.json").is_file())
+        .map(str::to_string)
+        .collect();
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        "--disable-features=DisableLoadExtensionCommandLineSwitch".into(),
+        format!("--load-extension={}", dirs.join(",")),
+    ]
+}
+
+pub fn open_browser(
+    paths: &Paths,
+    name: &str,
+    info: &Value,
+    urls: &[String],
+) -> Result<BrowserSnapshot> {
+    let _ctrl = acquire_control(paths, name)?;
+    let st = paths.bench_state(name);
+    let _block = FileLock::exclusive(&st.join("browser.lock"))?;
+    let profile = provide_bench_profile(paths, name)?;
+    let mut catalog = ProfileCatalog::load(paths);
+    catalog.touch_used(paths, name);
+
+    let mut snap = browser_snapshot(paths, name);
+    if snap.status == "bloqueado" {
+        bail!("{}", snap.error.unwrap_or_else(|| "browser bloqueado".into()));
+    }
+    let port = cdp_port_from_info(info)?;
+    if snap.status != "conectado" && snap.pid.is_some() {
+        if publish_endpoint(&st, port).unwrap_or(false) {
+            snap = browser_snapshot(paths, name);
+        }
+    }
+    if snap.status != "conectado" {
+        if snap.pid.is_some() {
+            bail!("Chromium da bancada está aberto sem CDP. Preserve a sessão.");
+        }
+        let _ = fs::remove_file(profile.join("DevToolsActivePort"));
+        let mut argv: Vec<String> = vec![
+            "chromium".into(),
+            "--ozone-platform=x11".into(),
+            "--ozone-platform-hint=x11".into(),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            format!("--remote-debugging-port={port}"),
+            "--renderer-process-limit=24".into(),
+            "--hide-crash-restore-bubble".into(),
+        ];
+        if let Some(scale) = info.get("browser_scale").and_then(|v| v.as_str()) {
+            argv.push(format!("--force-device-scale-factor={scale}"));
+        }
+        argv.extend(extension_args(paths, &st));
+        argv.extend([
+            "--password-store=basic".into(),
+            "--profile-directory=Default".into(),
+            format!("--user-data-dir={}", profile.to_string_lossy()),
+            "about:blank".into(),
+        ]);
+
+        let render = detect_integrated_gpu();
+        let gpu_env = chromium_gpu_env(&render);
+        bench_rpc(
+            paths,
+            name,
+            &json!({
+                "action": "launch",
+                "argv": argv,
+                "cwd": env::current_dir().unwrap_or_else(|_| st.clone()).to_string_lossy(),
+                "env": gpu_env,
+            }),
+            15,
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let _ = publish_endpoint(&st, port);
+            snap = browser_snapshot(paths, name);
+            if snap.status == "bloqueado" {
+                bail!("{}", snap.error.unwrap_or_else(|| "browser bloqueado".into()));
+            }
+            if snap.status == "conectado" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    if snap.status != "conectado" {
+        bail!("Chromium não expôs CDP dentro da bancada em 30s.");
+    }
+    for url in urls {
+        let encoded = url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>();
+        let _ = http_local_get_json(port, &format!("/json/new?{encoded}"), "PUT");
+    }
+    Ok(browser_snapshot(paths, name))
+}
+
+/// Unit `ExecStop`: cleanly SIGTERM Chromium so cookies flush before Xvnc dies,
+/// and delete disposable `.efemero` profiles automatically unless preserved.
+pub fn close_browser(paths: &Paths, name: &str) -> Result<Value> {
+    let name = validate_name(name)?;
+    let st = paths.bench_state(&name);
+    let rt = paths.bench_runtime(&name);
+    let profile = st.join("chromium");
+    let mut closed = false;
+    if let Ok(Some((pid, Some(owner_bench)))) = profile_owner_process(&profile)
+        && owner_bench == name
+    {
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        closed = true;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.is_empty()
+                || stat
+                    .rsplit_once(')')
+                    .and_then(|(_, r)| r.split_whitespace().next())
+                    == Some("Z")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    let catalog = ProfileCatalog::load(paths);
+    let preserve = catalog.is_persistent(&name)
+        || st.join(".keep").exists()
+        || rt.join("preserve-profile-on-stop").exists();
+    let mut removed = false;
+    if !preserve && profile.join(EPHEMERAL_MARK).exists() {
+        let _ = fs::remove_dir_all(&profile);
+        removed = true;
+    }
+    Ok(json!({ "closed": closed, "profile_removed": removed }))
+}
+
+pub fn ensure(
+    paths: &Paths,
+    name: &str,
+    owner: Option<&str>,
+    with_browser: bool,
+    url: Option<&str>,
+) -> Result<Value> {
+    let info = start(paths, name, owner)?;
+    let view = views_rpc(paths, "ensure", name).unwrap_or_else(|_| json!({}));
+    let cdp = if with_browser || url.is_some() {
+        let urls: Vec<String> = url.into_iter().map(str::to_string).collect();
+        open_browser(paths, name, &info, &urls)?
+    } else {
+        browser_snapshot(paths, name)
+    };
+    let owner_rec = load_owner(paths, name);
+    let mut out = info.as_object().cloned().unwrap_or_default();
+    if let Some(vmap) = view.as_object() {
+        for (k, v) in vmap {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out.remove("env");
+    out.insert("cdp".into(), serde_json::to_value(cdp)?);
+    out.insert(
+        "owner".into(),
+        json!(owner_rec.map(|o| o.owner).unwrap_or_else(|| "unknown".into())),
+    );
+    Ok(Value::Object(out))
+}
+
+pub fn list_benches(paths: &Paths) -> Vec<Value> {
+    let mut found = Vec::new();
+    let Ok(rd) = fs::read_dir(&paths.runtime_dir) else {
+        return found;
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().join("control.sock").exists())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let catalog = ProfileCatalog::load(paths);
+    for name in names {
+        let Ok(status) = bench_rpc(paths, &name, &json!({ "action": "status" }), 1) else {
+            continue;
+        };
+        let view = views_rpc(paths, "status", &name).unwrap_or_else(|_| json!({}));
+        let owner = load_owner(paths, &name);
+        let missions = crate::web::live_mission_summaries(paths, &name);
+        found.push(json!({
+            "name": name,
+            "display": status.get("display"),
+            "geometry": status.get("geometry"),
+            "mode": status.get("mode").or_else(|| status.get("control_mode")),
+            "control_mode": status.get("control_mode"),
+            "workspace": view.get("workspace"),
+            "monitor": view.get("monitor"),
+            "viewer_pid": view.get("viewer_pid"),
+            "owner": owner.as_ref().map(|o| &o.owner),
+            "last_actor": owner.as_ref().map(|o| &o.last_actor),
+            "persistent": catalog.is_persistent(&name),
+            "missions": missions,
+            "engine": status.get("engine").and_then(|v| v.as_str()).unwrap_or("python-legacy"),
+        }));
+    }
+    found
+}
+
+/// Sanitized diagnostic report for a bench and host stack (never leaks page URLs or credentials).
+pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
+    let name = validate_name(name)?;
+    let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, m.width, m.height, m.description))
+        .collect();
+    let layout = crate::config::resolve_layout(paths, cfg, &live_mons);
+    let render = detect_integrated_gpu();
+    let views_alive = views_rpc(paths, "layout", "").is_ok();
+    let bins = ["Xvnc", "openbox", "chromium", "vncviewer", "xdotool", "xclip"];
+    let missing_bins: Vec<&str> = bins
+        .iter()
+        .copied()
+        .filter(|b| {
+            !Command::new("sh")
+                .args(["-c", &format!("command -v {b} >/dev/null 2>&1")])
+                .status()
+                .is_ok_and(|s| s.success())
+        })
+        .collect();
+    let catalog = ProfileCatalog::load(paths);
+
+    let info = bench_rpc(paths, &name, &json!({ "action": "status", "refresh_geometry": true }), 2).ok();
+    let running = info.is_some();
+    let view = views_rpc(paths, "status", &name).unwrap_or_else(|_| json!({}));
+    let ws = view.get("workspace").and_then(|v| v.as_i64()).map(|v| v as i32);
+    let browser = browser_snapshot(paths, &name);
+    let recent_errors = recent_sanitized_errors(paths, &name, 5);
+    let pending = crate::web::pending_checkpoints(paths, &name);
+    let fila_waiting = fila::waiting_reason_for(paths, cfg, &name);
+    let ok = missing_bins.is_empty() && views_alive;
+
+    Ok(json!({
+        "ok": ok,
+        "running": running,
+        "name": name,
+        "at": now_brt_iso(),
+        "engine": info.as_ref().and_then(|i| i.get("engine")).cloned().unwrap_or_else(|| json!("rust")),
+        "engine_version": info.as_ref().and_then(|i| i.get("engine_version")).cloned().unwrap_or_else(|| json!(env!("CARGO_PKG_VERSION"))),
+        "views_supervisor": views_alive,
+        "missing_bins": missing_bins,
+        "render_driver": render.driver,
+        "render_node": render.render_node,
+        "display": info.as_ref().and_then(|i| i.get("display")),
+        "geometry": info.as_ref().and_then(|i| i.get("geometry")),
+        "layout": layout,
+        "workspace": ws,
+        "workspace_reserved": ws.is_some_and(|w| layout.contains(w)),
+        "viewer_running": view.get("viewer_pid").and_then(|v| v.as_u64()).is_some(),
+        "mode": info.as_ref().and_then(|i| i.get("mode")),
+        "tasks": info.as_ref().and_then(|i| i.get("tasks")),
+        "persistent_profile": catalog.is_persistent(&name),
+        "browser": browser,
+        "missions": crate::web::live_mission_summaries(paths, &name),
+        "pending_checkpoints": pending,
+        "fila_waiting": fila_waiting,
+        "recent_errors": recent_errors,
+    }))
+}
+
+fn recent_sanitized_errors(paths: &Paths, name: &str, max: usize) -> Vec<Value> {
+    let path = paths.bench_state(name).join("web-events.ndjson");
+    let Ok(file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut errs = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if let Ok(row) = serde_json::from_str::<Value>(&line)
+            && row.get("outcome").and_then(|v| v.as_str()) == Some("error_reconcile")
+        {
+            errs.push(json!({
+                "at": row.get("at"),
+                "mission": row.get("mission"),
+                "action": row.get("action"),
+                "error_code": row.get("error_code"),
+            }));
+        }
+    }
+    if errs.len() > max {
+        errs.split_off(errs.len() - max)
+    } else {
+        errs
+    }
+}
+
+pub fn should_reap(paths: &Paths, cfg: &BenchConfig, name: &str) -> bool {
+    if name == VAULT {
+        return false;
+    }
+    let rt = paths.bench_runtime(name);
+    if rt.join("human-control").exists() || rt.join("human-coop").exists() {
+        return false;
+    }
+    if let Ok(None) = FileLock::try_exclusive(&rt.join("input.lock")) {
+        return false;
+    }
+    let Some(seen) = last_activity(paths, name) else {
+        return false;
+    };
+    if unix_now() - seen < cfg.idle_seconds as f64 {
+        return false;
+    }
+    if !crate::web::pending_checkpoints(paths, name).is_empty() {
+        return false;
+    }
+    if fila::is_heavy_active(paths, name) {
+        return false;
+    }
+    true
+}
+
+pub fn reap_idle(paths: &Paths, cfg: &BenchConfig) -> Vec<String> {
+    let mut stopped = Vec::new();
+    let Ok(rd) = fs::read_dir(&paths.runtime_dir) else {
+        return stopped;
+    };
+    for entry in rd.flatten() {
+        if !entry.path().join("control.sock").exists() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !should_reap(paths, cfg, &name) {
+            continue;
+        }
+        let catalog = ProfileCatalog::load(paths);
+        // Persistent profiles only close Chromium and stay ready; disposable benches stop completely.
+        if catalog.is_persistent(&name) {
+            if let Ok(res) = close_browser(paths, &name)
+                && res.get("closed").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                stopped.push(format!("{name}(chromium)"));
+            }
+        } else if stop(paths, &name, false).is_ok() {
+            stopped.push(name);
+        }
+    }
+    stopped
+}

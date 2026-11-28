@@ -7,3 +7,4 @@ desktop/extensoes/
 desktop/extensoes-padrao
 *.log
 .DS_Store
+rust/target/

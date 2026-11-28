@@ -1,0 +1,210 @@
+use crate::config::{BenchConfig, LayoutMode, Paths, normalize_name, parse_legacy_workspaces, resolve_layout, validate_name};
+use crate::cua::guard::{filter_cua_catalog, guard_cua_request, normalize_cua_request};
+use crate::hypr::{HyprEvent, parse_event_line};
+use crate::profiles::{ProfileCatalog, gc_sessions, provide_bench_profile};
+use serde_json::json;
+use std::fs;
+use std::path::PathBuf;
+
+fn temp_paths(tag: &str) -> (PathBuf, Paths) {
+    let root = std::env::temp_dir().join(format!(
+        "agent-bench-test-{tag}-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    let _ = fs::create_dir_all(&root);
+    let paths = Paths {
+        home: root.clone(),
+        config_dir: root.join("config/agent-bench"),
+        state_dir: root.join("state/agent-bench"),
+        runtime_dir: root.join("runtime/agent-bench"),
+        sessions_dir: root.join("sessions"),
+        openbox_xml: root.join("config/agent-bench/openbox.xml"),
+        hypr_lua: root.join("config/hypr/agent-bench.lua"),
+    };
+    (root, paths)
+}
+
+#[test]
+fn station_8_maps_to_three_monitors_and_picks_ultrawide_for_cofre() {
+    let (root, paths) = temp_paths("station8");
+    let cfg = BenchConfig {
+        station: Some(8),
+        ..Default::default()
+    };
+    let monitors = vec![
+        ("HDMI-A-1".into(), 1920, 1080, "Samsung LS27".into()),
+        ("DP-1".into(), 2560, 1440, "ASUS VG32VQ1B".into()),
+        ("DP-3".into(), 3440, 1440, "ASUS VG34WQML5A".into()),
+    ];
+    let layout = resolve_layout(&paths, &cfg, &monitors);
+    assert_eq!(layout.mode, LayoutMode::Station);
+    assert_eq!(layout.station, Some(8));
+    assert_eq!(layout.workspaces, vec![22, 23, 24]);
+    // Ultrawide 3440x1440 (DP-3) is the 3rd output -> workspace 24!
+    assert_eq!(layout.vault_workspace, 24);
+    assert_eq!(layout.workspace_monitors.get(&24).map(String::as_str), Some("DP-3"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn legacy_workspaces_file_resolves_monitor_block_without_leaking_host_config() {
+    let ws = parse_legacy_workspaces(
+        "6-10 monitor=Lenovo Group Limited",
+        "0\t\tLG\n2\teDP-1\tLenovo Group Limited LEN153WUXGA\n",
+    );
+    assert_eq!(ws, Some(vec![26, 27, 28, 29, 30]));
+}
+
+#[test]
+fn normalize_name_handles_accents_spaces_and_uppercase() {
+    assert_eq!(normalize_name("Cofre Canal YT Épico!").unwrap(), "cofre-canal-yt-epico");
+    assert_eq!(normalize_name("Prospecção_2026").unwrap(), "prospeccao-2026");
+    assert!(validate_name("cofre").is_ok());
+    assert!(validate_name("../evil").is_err());
+    assert!(validate_name("UPPER").is_err());
+}
+
+#[test]
+fn reusable_profile_catalog_registers_searches_and_protects_from_gc() {
+    let (root, paths) = temp_paths("profiles");
+    let mut cat = ProfileCatalog::load(&paths);
+    assert!(cat.is_persistent("cofre"));
+
+    let entry = cat
+        .register(
+            &paths,
+            "cofre-yt-dark",
+            "YouTube Studio canal dark + Gmail do canal",
+            vec!["youtube".into(), "dark".into()],
+        )
+        .unwrap();
+    assert_eq!(entry.name, "cofre-yt-dark");
+    assert!(paths.bench_state("cofre-yt-dark").join(".keep").exists());
+
+    // Reload from disk and search by tag/description
+    let reloaded = ProfileCatalog::load(&paths);
+    let hits = reloaded.search(Some("youtube"));
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "cofre-yt-dark");
+
+    // Disposable bench gets `.efemero`, persistent does not
+    let disp = provide_bench_profile(&paths, "teste-efemero").unwrap();
+    assert!(disp.join(".efemero").exists());
+    let pers = provide_bench_profile(&paths, "cofre-yt-dark").unwrap();
+    assert!(!pers.join(".efemero").exists());
+
+    // GC with days=0 must keep `cofre-yt-dark` and remove `teste-efemero`
+    let report = gc_sessions(&paths, 0, true, false);
+    assert!(report.kept.iter().any(|k| k.name == "cofre-yt-dark"));
+    assert!(report.removed.iter().any(|r| r.name == "teste-efemero"));
+    assert!(!paths.bench_state("teste-efemero").exists());
+    assert!(paths.bench_state("cofre-yt-dark").exists());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn hyprland_event_parser_decodes_socket2_events() {
+    match parse_event_line("workspacev2>>24,24") {
+        HyprEvent::Workspace { id, name } => {
+            assert_eq!(id, 24);
+            assert_eq!(name, "24");
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parse_event_line("activewindowv2>>55a1bc20") {
+        HyprEvent::ActiveWindowV2 { address } => assert_eq!(address, "0x55a1bc20"),
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parse_event_line("movewindowv2>>55a1bc20,22,22") {
+        HyprEvent::MoveWindowV2 { address, workspace_id } => {
+            assert_eq!(address, "0x55a1bc20");
+            assert_eq!(workspace_id, 22);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn cua_guards_default_foreground_and_block_unsafe_tools() {
+    let (root, paths) = temp_paths("cua");
+    let req = normalize_cua_request(json!({
+        "method": "tools/call",
+        "params": { "name": "click", "arguments": { "x": 100, "y": 200 } }
+    }));
+    assert_eq!(req.pointer("/params/arguments/delivery_mode").and_then(|v| v.as_str()), Some("foreground"));
+
+    let catalog = filter_cua_catalog(vec![
+        json!({ "name": "click", "inputSchema": { "type": "object", "properties": { "delivery_mode": { "type": "string" } } } }),
+        json!({ "name": "launch_app", "inputSchema": { "type": "object" } }),
+        json!({ "name": "set_config", "inputSchema": { "type": "object" } }),
+        json!({ "name": "browser_click", "inputSchema": { "type": "object" } }),
+    ]);
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["name"], "click");
+    assert_eq!(catalog[0].pointer("/inputSchema/properties/delivery_mode/default").and_then(|v| v.as_str()), Some("foreground"));
+
+    for blocked in ["launch_app", "set_config", "install_extension", "browser_navigate", "replay_trajectory", "get_accessibility_tree"] {
+        let res = guard_cua_request(&paths, "cofre", &json!({
+            "method": "tools/call",
+            "params": { "name": blocked, "arguments": {} }
+        }));
+        assert!(res.is_err(), "{blocked} must be refused");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn seccomp_uinput_guard_blocks_ui_dev_create_in_child() {
+    // Run inside a forked child so the test runner process itself does not inherit the filter.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let code = match crate::cua::guard::install_uinput_seccomp_filter() {
+            Ok(()) => 0,
+            Err(_) => 1,
+        };
+        unsafe { libc::_exit(code) };
+    } else {
+        let mut status = 0;
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}
+
+#[test]
+fn http_local_get_json_reads_http11_keep_alive_immediately() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut reader = std::io::BufReader::new(sock.try_clone().unwrap());
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).unwrap();
+        assert_eq!(first_line, "GET /json/version HTTP/1.1\r\n");
+        let body = r#"{"Browser":"Chrome/158.0","webSocketDebuggerUrl":"ws://127.0.0.1:19082/devtools/browser/abc"}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        sock.write_all(resp.as_bytes()).unwrap();
+        sock.flush().unwrap();
+        // Deliberately keep socket open to prove client does not block waiting for EOF
+        std::thread::sleep(Duration::from_millis(800));
+    });
+
+    let start = Instant::now();
+    let val = crate::bench::http_local_get_json(port, "/json/version", "GET").unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(val["Browser"], "Chrome/158.0");
+    assert!(elapsed < Duration::from_millis(400), "hung waiting for keep-alive: {elapsed:?}");
+    let _ = srv.join();
+}

@@ -1,0 +1,499 @@
+use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use chrono_tz::America::Sao_Paulo;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const VAULT: &str = "cofre";
+pub const EPHEMERAL_MARK: &str = ".efemero";
+pub const CDP_PORT_BASE: u16 = 19000;
+pub const DEFAULT_STATION: u32 = 8;
+pub const DEFAULT_GEOMETRY: &str = "1600x1000";
+pub const DEFAULT_IDLE_SECONDS: u64 = 15 * 60;
+pub const DEFAULT_GC_DAYS: u64 = 30;
+pub const EPHEMERAL_AUTO_CLEAN_HOURS: u64 = 24;
+pub const MAX_AGENT_TABS: usize = 12;
+pub const MAX_MISSION_TABS: usize = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BenchConfig {
+    /// Dedicated Station number (1..10) when yakumy.station is active.
+    /// With 3 monitors, Station 8 maps to workspaces [22, 23, 24].
+    pub station: Option<u32>,
+    /// Preferred monitor name or description substring for the vault (`cofre`).
+    /// Defaults to the widest landscape monitor (e.g. 3440x1440 ultrawide DP-3).
+    pub vault_monitor: Option<String>,
+    /// Fixed Xvnc geometry so tiling viewers never shrink/break agent page layout.
+    pub geometry: String,
+    /// Allow viewer RemoteResize (false by default in Station tiling mode).
+    pub remote_resize: bool,
+    /// Idle timeout in seconds before reaping inactive benches (default: 900s).
+    pub idle_seconds: u64,
+    /// Heavy GPU/3D queue settings.
+    pub heavy_slots: usize,
+    pub vram_min_free_mib: u64,
+    pub cpu_quota_normal: String,
+    /// Explicit workspace override (e.g. notebook without Station).
+    pub workspaces: Option<Vec<i32>>,
+}
+
+impl Default for BenchConfig {
+    fn default() -> Self {
+        Self {
+            station: None,
+            vault_monitor: None,
+            geometry: DEFAULT_GEOMETRY.to_string(),
+            remote_resize: false,
+            idle_seconds: env::var("AGENT_BENCH_IDLE_SECONDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_IDLE_SECONDS),
+            heavy_slots: env::var("AGENT_BENCH_VAGAS_PESADAS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2),
+            vram_min_free_mib: env::var("AGENT_BENCH_VRAM_LIVRE_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(9000),
+            cpu_quota_normal: env::var("AGENT_BENCH_COTA_FORA_DA_FILA")
+                .unwrap_or_else(|_| "300%".to_string()),
+            workspaces: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    pub home: PathBuf,
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    pub openbox_xml: PathBuf,
+    #[allow(dead_code)]
+    pub hypr_lua: PathBuf,
+}
+
+impl Paths {
+    pub fn discover() -> Self {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let xdg_config = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let xdg_state = env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/state"));
+        let uid = unsafe { libc::getuid() };
+        let runtime_root = env::var_os("AGENT_BENCH_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}/agent-bench")));
+        let sessions_dir = env::var_os("AGENT_BENCH_SESSIONS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let agents_sessions = home.join(".agents/desktop/sessions");
+                if agents_sessions.exists() {
+                    agents_sessions
+                } else {
+                    home.join(".local/share/omarchy-agent-bench/desktop/sessions")
+                }
+            });
+        let openbox_xml = env::var_os("AGENT_BENCH_OPENBOX_XML")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let candidates = [
+                    home.join(".agents/desktop/openbox.xml"),
+                    home.join(".local/share/omarchy-agent-bench/desktop/openbox.xml"),
+                    xdg_config.join("agent-bench/openbox.xml"),
+                ];
+                candidates
+                    .into_iter()
+                    .find(|p| p.exists())
+                    .unwrap_or_else(|| xdg_config.join("agent-bench/openbox.xml"))
+            });
+
+        Self {
+            config_dir: xdg_config.join("agent-bench"),
+            state_dir: xdg_state.join("agent-bench"),
+            runtime_dir: runtime_root,
+            sessions_dir,
+            openbox_xml,
+            hypr_lua: xdg_config.join("hypr/agent-bench.lua"),
+            home,
+        }
+    }
+
+    pub fn bench_runtime(&self, name: &str) -> PathBuf {
+        self.runtime_dir.join(name)
+    }
+
+    pub fn bench_state(&self, name: &str) -> PathBuf {
+        self.sessions_dir.join(name)
+    }
+
+    pub fn views_sock(&self) -> PathBuf {
+        self.runtime_dir.join("views.sock")
+    }
+
+    pub fn views_json(&self) -> PathBuf {
+        self.runtime_dir.join("views.json")
+    }
+
+    pub fn view_workspaces_tsv(&self) -> PathBuf {
+        self.runtime_dir.join("view-workspaces.tsv")
+    }
+
+    pub fn bar_json(&self) -> PathBuf {
+        self.runtime_dir.join("bar.json")
+    }
+
+    pub fn fila_json(&self) -> PathBuf {
+        self.state_dir.join("fila.json")
+    }
+
+    pub fn profiles_json(&self) -> PathBuf {
+        self.config_dir.join("profiles.json")
+    }
+
+    pub fn config_toml(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    pub fn load_config(&self) -> BenchConfig {
+        let mut cfg = fs::read_to_string(self.config_toml())
+            .ok()
+            .and_then(|s| toml::from_str::<BenchConfig>(&s).ok())
+            .unwrap_or_default();
+        if let Ok(st) = env::var("AGENT_BENCH_STATION")
+            && let Ok(n) = st.parse::<u32>()
+        {
+            cfg.station = Some(n);
+        }
+        cfg
+    }
+}
+
+/// Resolved workspace layout: either Station mode (3 monitors synchronized on Station N)
+/// or Classic / per-monitor block mode (e.g. notebook workspaces 26-30 or 6-11).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceLayout {
+    pub mode: LayoutMode,
+    pub station: Option<u32>,
+    /// Workspace IDs owned by agent benches.
+    pub workspaces: Vec<i32>,
+    /// Mapping of workspace ID -> monitor name (when pinned in Station mode).
+    pub workspace_monitors: BTreeMap<i32, String>,
+    /// Preferred workspace ID for `cofre` (widest monitor in Station mode, or first slot).
+    pub vault_workspace: i32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutMode {
+    Station,
+    Classic,
+}
+
+impl WorkspaceLayout {
+    pub fn label(&self) -> String {
+        if let Some(st) = self.station {
+            let ids: Vec<String> = self.workspaces.iter().map(|w| w.to_string()).collect();
+            format!("Station {st} (Super+{st}, workspaces {})", ids.join(", "))
+        } else if let (Some(first), Some(last)) = (self.workspaces.first(), self.workspaces.last()) {
+            format!("{first}–{last}")
+        } else {
+            "6–11".to_string()
+        }
+    }
+
+    pub fn contains(&self, ws: i32) -> bool {
+        self.workspaces.contains(&ws)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StationConfigFile {
+    #[serde(rename = "workspaceMode")]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    enabled: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StationMapFile {
+    mapping: Option<StationMappingInner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StationMappingInner {
+    outputs: Vec<String>,
+}
+
+/// Resolve workspace layout from config, yakumy.station files, or legacy workspaces file.
+pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String, u32, u32, String)]) -> WorkspaceLayout {
+    if let Some(explicit) = &cfg.workspaces
+        && !explicit.is_empty()
+    {
+        return WorkspaceLayout {
+            mode: LayoutMode::Classic,
+            station: None,
+            workspaces: explicit.clone(),
+            workspace_monitors: BTreeMap::new(),
+            vault_workspace: explicit[0],
+        };
+    }
+
+    // Check if yakumy.station is installed & in station mode, OR explicitly configured via cfg.station.
+    let xdg_config = paths.config_dir.parent().unwrap_or(&paths.home);
+    let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
+    let station_cfg_path = xdg_config.join("omarchy/station/config.json");
+    let station_map_path = xdg_state.join("omarchy/station/workspace-map.json");
+
+    let station_cfg: Option<StationConfigFile> = fs::read_to_string(&station_cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let station_mode_active = station_cfg
+        .as_ref()
+        .and_then(|c| c.workspace_mode.as_deref())
+        == Some("station");
+
+    if cfg.station.is_some() || station_mode_active {
+        let station_num = cfg.station.unwrap_or(DEFAULT_STATION).max(1);
+        let outputs: Vec<String> = fs::read_to_string(&station_map_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<StationMapFile>(&s).ok())
+            .and_then(|m| m.mapping)
+            .map(|m| m.outputs)
+            .filter(|v| !v.is_empty())
+            .or_else(|| station_cfg.map(|c| c.enabled).filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| {
+                if !live_monitors.is_empty() {
+                    live_monitors.iter().map(|m| m.0.clone()).collect()
+                } else {
+                    vec!["HDMI-A-1".into(), "DP-1".into(), "DP-3".into()]
+                }
+            });
+
+        let n = outputs.len() as i32;
+        let mut workspaces = Vec::with_capacity(outputs.len());
+        let mut workspace_monitors = BTreeMap::new();
+        for (i, output) in outputs.iter().enumerate() {
+            // Exact yakumy.station Grid.js formula: (s - 1) * n + i + 1
+            let ws_id = (station_num as i32 - 1) * n + (i as i32) + 1;
+            workspaces.push(ws_id);
+            workspace_monitors.insert(ws_id, output.clone());
+        }
+
+        // Pick vault monitor: explicit config > widest monitor (e.g. 3440x1440 ultrawide) > last/center monitor.
+        let vault_ws = pick_vault_workspace(&workspace_monitors, cfg.vault_monitor.as_deref(), live_monitors);
+
+        return WorkspaceLayout {
+            mode: LayoutMode::Station,
+            station: Some(station_num),
+            workspaces,
+            workspace_monitors,
+            vault_workspace: vault_ws,
+        };
+    }
+
+    // Legacy Omarchy 4.5 workspaces file (~/.config/agent-bench/workspaces)
+    let ws_file = paths.config_dir.join("workspaces");
+    let state_file = xdg_state.join("omarchy/monitor-workspaces");
+    if let Some(ws) = parse_legacy_workspaces(
+        &fs::read_to_string(&ws_file).unwrap_or_default(),
+        &fs::read_to_string(&state_file).unwrap_or_default(),
+    ) {
+        let vault_workspace = ws[0];
+        return WorkspaceLayout {
+            mode: LayoutMode::Classic,
+            station: None,
+            workspaces: ws,
+            workspace_monitors: BTreeMap::new(),
+            vault_workspace,
+        };
+    }
+
+    WorkspaceLayout {
+        mode: LayoutMode::Classic,
+        station: None,
+        workspaces: vec![6, 7, 8, 9, 10, 11],
+        workspace_monitors: BTreeMap::new(),
+        vault_workspace: 6,
+    }
+}
+
+fn pick_vault_workspace(
+    ws_monitors: &BTreeMap<i32, String>,
+    preferred: Option<&str>,
+    live_monitors: &[(String, u32, u32, String)],
+) -> i32 {
+    if let Some(pref) = preferred {
+        for (&ws, mon) in ws_monitors {
+            if mon.eq_ignore_ascii_case(pref) {
+                return ws;
+            }
+            if let Some((_, _, _, desc)) = live_monitors.iter().find(|m| m.0 == *mon)
+                && desc.to_lowercase().contains(&pref.to_lowercase())
+            {
+                return ws;
+            }
+        }
+    }
+    // Prefer widest live monitor (ultrawide 3440x1440 wins automatically!)
+    let mut best: Option<(u32, i32)> = None;
+    for (&ws, mon) in ws_monitors {
+        if let Some((_, w, _, _)) = live_monitors.iter().find(|m| m.0 == *mon) {
+            if best.is_none_or(|(bw, _)| *w > bw) {
+                best = Some((*w, ws));
+            }
+        }
+    }
+    if let Some((_, ws)) = best {
+        return ws;
+    }
+    *ws_monitors.keys().next_back().unwrap_or(&22)
+}
+
+pub fn parse_legacy_workspaces(config_text: &str, state_text: &str) -> Option<Vec<i32>> {
+    for line in config_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, "monitor=");
+        let range_part = parts.next()?.trim();
+        let monitor_prefix = parts.next().map(str::trim);
+        let (a_str, b_str) = range_part.split_once('-')?;
+        let first: i32 = a_str.trim().parse().ok()?;
+        let last: i32 = b_str.trim().parse().ok()?;
+        if first < 1 || first > last || last - first >= 10 {
+            return None;
+        }
+        let mut base = 0;
+        if let Some(prefix) = monitor_prefix {
+            for sline in state_text.lines() {
+                let cols: Vec<&str> = sline.split('\t').collect();
+                if cols.len() == 3
+                    && let Ok(block) = cols[0].parse::<i32>()
+                    && cols[2].starts_with(prefix)
+                    && last <= 10
+                {
+                    base = block * 10;
+                    break;
+                }
+            }
+        }
+        return Some((base + first..=base + last).collect());
+    }
+    None
+}
+
+/// Validate strict bench/mission identifier: `[a-z0-9][a-z0-9-]{0,39}`.
+pub fn validate_name(name: &str) -> Result<String> {
+    if name.is_empty() || name.len() > 40 {
+        bail!("Use um nome com letras minúsculas, números e hífen (1 a 40 caracteres).");
+    }
+    let bytes = name.as_bytes();
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        bail!("Nome inválido '{name}': deve começar com letra minúscula ou número.");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    {
+        bail!("Nome inválido '{name}': use apenas letras minúsculas, números e hífen.");
+    }
+    Ok(name.to_string())
+}
+
+/// Normalize user/agent-supplied name (strip accents, lowercase, replace spaces/underscores with `-`).
+pub fn normalize_name(raw: &str) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = true;
+    for ch in raw.chars() {
+        let mapped = strip_pt_accent(ch).to_ascii_lowercase();
+        if mapped.is_ascii_lowercase() || mapped.is_ascii_digit() {
+            out.push(mapped);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > 40 {
+        out.truncate(40);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    validate_name(&out)
+}
+
+fn strip_pt_accent(ch: char) -> char {
+    match ch {
+        'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+        'ç' | 'Ç' => 'c',
+        'ñ' | 'Ñ' => 'n',
+        other => other,
+    }
+}
+
+/// Current timestamp formatted in Brasília timezone (America/Sao_Paulo).
+pub fn now_brt_iso() -> String {
+    Utc::now().with_timezone(&Sao_Paulo).to_rfc3339()
+}
+
+pub fn now_brt_stamp() -> String {
+    Utc::now()
+        .with_timezone(&Sao_Paulo)
+        .format("%Y%m%d-%H%M%S")
+        .to_string()
+}
+
+#[allow(dead_code)]
+pub fn format_brt(ts: f64) -> String {
+    DateTime::<Utc>::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.with_timezone(&Sao_Paulo).format("%H:%M").to_string())
+        .unwrap_or_else(|| "??:??".to_string())
+}
+
+pub fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !path.exists() {
+        fs::create_dir_all(path)?;
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+pub fn atomic_write_private(path: &Path, content: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", rand::random::<u32>()));
+    fs::write(&tmp, content)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
