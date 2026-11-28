@@ -196,12 +196,25 @@ pub fn acquire_control(paths: &Paths, name: &str) -> Result<FileLock> {
     Ok(lock)
 }
 
-/// Infer calling agent harness from env vars or ancestor process tree in `/proc`.
+/// Infer calling agent harness/origin from env vars or ancestor process tree in `/proc`.
 pub fn infer_owner() -> String {
     if let Ok(explicit) = env::var("AGENT_BENCH_OWNER")
         && !explicit.trim().is_empty()
     {
         return explicit.trim().to_string();
+    }
+    if let Ok(maestri) = env::var("MAESTRI_AGENT_NAME")
+        && !maestri.trim().is_empty()
+    {
+        return format!("maestri:{}", maestri.trim());
+    }
+    if let Ok(rotulo) = env::var("DESPACHO_ROTULO")
+        && !rotulo.trim().is_empty()
+    {
+        return format!("hermes {}", rotulo.trim());
+    }
+    if env::var_os("DESPACHO_ID").is_some() || env::var_os("HERMES_SESSION_CHAT_ID").is_some() {
+        return "hermes".to_string();
     }
     for (var, label) in [
         ("ANTIGRAVITY_CONVERSATION_ID", "antigravity"),
@@ -210,6 +223,7 @@ pub fn infer_owner() -> String {
         ("CLAUDECODE", "claude"),
         ("CLAUDE_CODE", "claude"),
         ("CODEX_HOME", "codex"),
+        ("PI_SESSION", "pi"),
         ("HERMES_HOME", "hermes"),
         ("OPENCODE", "opencode"),
         ("GEMINI_CLI", "gemini"),
@@ -218,7 +232,7 @@ pub fn infer_owner() -> String {
             return label.to_string();
         }
     }
-    owner_from_ancestors(unsafe { libc::getppid() }).unwrap_or_else(|| "unknown".to_string())
+    owner_from_ancestors(unsafe { libc::getppid() }).unwrap_or_else(|| "agente".to_string())
 }
 
 pub fn owner_from_ancestors(mut pid: i32) -> Option<String> {
@@ -232,6 +246,9 @@ pub fn owner_from_ancestors(mut pid: i32) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(|s| String::from_utf8_lossy(s).into_owned())
             .collect();
+        if args.iter().any(|a| a.contains("/.hermes/despachos/") || a.contains("despachar")) {
+            return Some("hermes".to_string());
+        }
         let names: Vec<String> = args
             .iter()
             .take(2)
@@ -241,6 +258,9 @@ pub fn owner_from_ancestors(mut pid: i32) -> Option<String> {
             && args.iter().any(|a| a.contains("Daily Work app"))
         {
             return Some("dailywork".to_string());
+        }
+        if names.iter().any(|n| n == "claude9r" || n == "dsh") {
+            return Some("hermes".to_string());
         }
         for &h in HARNESSES {
             if names

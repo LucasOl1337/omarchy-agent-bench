@@ -358,6 +358,7 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
         .ok_or_else(|| anyhow!("endpoint_invalid: sem webSocketDebuggerUrl"))?;
 
     let _ctrl_lock = acquire_control(paths, &bench_name)?;
+    let _ = crate::control::claim_owner(paths, &bench_name, None);
     let _ = views_rpc(paths, "status", &bench_name);
 
     let missions_dir = paths.bench_state(&bench_name).join("web-missions");
@@ -694,6 +695,7 @@ async fn execute_single(
             }
             // Brief auto-settle so immediate `observe` rarely hits blank/loading frames!
             wait_page_ready(cdp, &sid, Duration::from_millis(1200)).await;
+            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "abriu página", None, false).await;
             return Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }));
         }
         _ => {}
@@ -751,6 +753,7 @@ async fn execute_single(
             bail!("navigation_failed: {err}");
         }
         wait_page_ready(cdp, &sid, Duration::from_millis(1200)).await;
+        show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "navegou", None, false).await;
         return Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }));
     }
 
@@ -827,14 +830,18 @@ async fn execute_single(
     }
 
     match action {
-        "observe" => observe_page(paths, bench_name, cdp, &sid, state, &tab, selected_frame_id.as_deref(), args).await,
+        "observe" => {
+            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "observando", None, false).await;
+            observe_page(paths, bench_name, cdp, &sid, state, &tab, selected_frame_id.as_deref(), args).await
+        }
         "read" => read_stored_snapshot(state, &tab, args),
         "screenshot" => take_screenshot(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
-        "click" => smart_click(paths, bench_name, cdp, &sid, state, &tab, args).await,
-        "fill" => smart_fill(cdp, &sid, state, &tab, args).await,
+        "click" => smart_click(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
+        "fill" => smart_fill(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
         "upload" => upload_files(cdp, &sid, state, &tab, args).await,
         "key" => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, &format!("tecla {key}"), None, false).await;
             send_key(cdp, &sid, key).await?;
             if key == "Enter" {
                 record_send_marker(paths, bench_name, cdp, &sid).await;
@@ -855,6 +862,7 @@ async fn execute_single(
             let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(h / 2.0);
             let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(600.0);
+            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "rolando", Some((x, y)), false).await;
             cdp.call(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy }),
@@ -1431,10 +1439,26 @@ async fn take_screenshot(
         }
     }
 
+    let _ = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "(() => { const h = document.getElementById('__agent_bench_hud__'); if (h) h.style.display = 'none'; })()" }),
+            Some(sid),
+        )
+        .await;
+
     let cap_res = cdp
         .call(
             "Page.captureScreenshot",
             json!({ "format": "png", "captureBeyondViewport": false }),
+            Some(sid),
+        )
+        .await;
+
+    let _ = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "(() => { const h = document.getElementById('__agent_bench_hud__'); if (h) h.style.display = ''; })()" }),
             Some(sid),
         )
         .await;
@@ -1472,6 +1496,7 @@ async fn take_screenshot(
 async fn smart_click(
     paths: &Paths,
     bench_name: &str,
+    mission_name: &str,
     cdp: &mut CdpClient,
     sid: &str,
     state: &mut MissionState,
@@ -1489,6 +1514,7 @@ async fn smart_click(
             .and_then(|r| r.marks.get(&mark_key))
             .cloned()
             .ok_or_else(|| anyhow!("stale_mark: tire screenshot --marks antes de clicar na marca {mark_key}"))?;
+        show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "clicando", Some((mark.x, mark.y)), true).await;
         dispatch_mouse_click(cdp, sid, mark.x, mark.y).await?;
         let repeat_send = maybe_track_send_control(paths, bench_name, cdp, sid, &mark.name).await;
         return Ok(json!({
@@ -1628,6 +1654,7 @@ async fn smart_click(
         bail!("target_obscured: elemento coberto por sobreposição/modal; faça screenshot --marks");
     };
 
+    show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "clicando", Some((x, y)), true).await;
     dispatch_mouse_click(cdp, sid, x, y).await?;
     if let Some(rec) = state.tabs.get_mut(tab) {
         rec.used_backends.push(backend);
@@ -1640,6 +1667,110 @@ async fn smart_click(
         "repeat_send": repeat_send,
         "next": "observe",
     }))
+}
+
+/// Live multiplayer-style agent cursor + name/origin pill + bench mode badge inside Chromium.
+/// Pure `pointer-events: none` DOM overlay: never blocks clicks or `elementFromPoint`, auto-fades,
+/// and hides itself automatically during `Page.captureScreenshot`.
+async fn show_agent_cursor(
+    paths: &Paths,
+    bench_name: &str,
+    cdp: &mut CdpClient,
+    sid: &str,
+    mission_name: &str,
+    action_label: &str,
+    coords: Option<(f64, f64)>,
+    ripple: bool,
+) {
+    let actor = crate::control::infer_owner();
+    let (mode, _) = crate::control::mode_of(paths, bench_name);
+    let mode_text = match mode {
+        crate::control::ControlMode::Coop => "🤝 Coop · seu mouse liberado",
+        crate::control::ControlMode::Humano => "⏸ Pausado · controle seu",
+        crate::control::ControlMode::Agente => "🤖 Agente",
+    };
+    let key = format!("{actor}:{mission_name}");
+    let mut hash: u32 = 2166136261;
+    for b in key.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    let palette = ["#0ea5e9", "#8b5cf6", "#f97316", "#10b981", "#ec4899", "#eab308"];
+    let color = palette[(hash as usize) % palette.len()];
+    let slug: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(32)
+        .collect();
+    let label = format!("{actor} · {mission_name}");
+    let payload = json!({
+        "slug": slug,
+        "label": label,
+        "action": action_label,
+        "color": color,
+        "bench": bench_name,
+        "mode": mode_text,
+        "hasCoords": coords.is_some(),
+        "x": coords.map(|(x, _)| x).unwrap_or(0.0),
+        "y": coords.map(|(_, y)| y).unwrap_or(0.0),
+        "ripple": ripple,
+    });
+    let js = format!(
+        r##"((p) => {{
+            if (!document.documentElement) return;
+            let hud = document.getElementById('__agent_bench_hud__');
+            if (!hud) {{
+                hud = document.createElement('div');
+                hud.id = '__agent_bench_hud__';
+                hud.style.cssText = 'position:fixed;inset:0;pointer-events:none !important;user-select:none;z-index:2147483646;overflow:hidden;';
+                document.documentElement.appendChild(hud);
+            }}
+            let badge = document.getElementById('__ab_mode_pill__');
+            if (!badge) {{
+                badge = document.createElement('div');
+                badge.id = '__ab_mode_pill__';
+                badge.style.cssText = 'position:fixed;top:10px;right:12px;pointer-events:none;background:rgba(15,23,42,0.88);color:#f8fafc;border:1px solid rgba(148,163,184,0.35);font:600 11px/15px system-ui,-apple-system,sans-serif;padding:4px 10px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,0.35);transition:opacity 400ms ease;backdrop-filter:blur(6px);';
+                hud.appendChild(badge);
+            }}
+            badge.textContent = p.mode + ' · ' + p.label + ' (' + p.action + ')';
+            badge.style.borderColor = p.color;
+            badge.style.opacity = '0.96';
+            clearTimeout(badge.__fade1);
+            badge.__fade1 = setTimeout(() => {{ badge.style.opacity = '0.45'; }}, 6000);
+
+            if (p.hasCoords) {{
+                const cid = '__ab_cur_' + p.slug;
+                let cur = document.getElementById(cid);
+                if (!cur) {{
+                    cur = document.createElement('div');
+                    cur.id = cid;
+                    cur.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;transition:transform 210ms cubic-bezier(0.22,1,0.36,1),opacity 450ms ease;will-change:transform;';
+                    cur.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" style="display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.55));"><path d="M3 2l7.2 19.2 2.8-6.4 6.4-2.8L3 2z" fill="${{p.color}}" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/></svg><div class="__ab_tag__" style="position:absolute;left:18px;top:14px;white-space:nowrap;background:${{p.color}};color:#fff;font:700 11px/14px system-ui,-apple-system,sans-serif;padding:3px 9px;border-radius:999px;box-shadow:0 3px 10px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.28);"></div>`;
+                    hud.appendChild(cur);
+                }}
+                const tag = cur.querySelector('.__ab_tag__');
+                if (tag) tag.textContent = p.label + ' · ' + p.action;
+                cur.style.opacity = '1';
+                cur.style.transform = `translate3d(${{Math.round(p.x)}}px, ${{Math.round(p.y)}}px, 0)`;
+                clearTimeout(cur.__fade1);
+                clearTimeout(cur.__fade2);
+                cur.__fade1 = setTimeout(() => {{ cur.style.opacity = '0.45'; }}, 6000);
+                cur.__fade2 = setTimeout(() => {{ cur.style.opacity = '0'; }}, 20000);
+
+                if (p.ripple) {{
+                    const ring = document.createElement('div');
+                    ring.style.cssText = `position:fixed;left:${{Math.round(p.x - 16)}}px;top:${{Math.round(p.y - 16)}}px;width:32px;height:32px;border-radius:50%;border:2.5px solid ${{p.color}};background:transparent;pointer-events:none;transform:scale(0.35);opacity:0.95;transition:transform 420ms ease-out,opacity 420ms ease-out;`;
+                    hud.appendChild(ring);
+                    requestAnimationFrame(() => {{ ring.style.transform = 'scale(1.65)'; ring.style.opacity = '0'; }});
+                    setTimeout(() => ring.remove(), 480);
+                }}
+            }}
+        }})({})"##,
+        payload
+    );
+    let _ = cdp
+        .call("Runtime.evaluate", json!({ "expression": js }), Some(sid))
+        .await;
 }
 
 async fn dispatch_mouse_click(cdp: &mut CdpClient, sid: &str, x: f64, y: f64) -> Result<()> {
@@ -1665,6 +1796,9 @@ async fn dispatch_mouse_click(cdp: &mut CdpClient, sid: &str, x: f64, y: f64) ->
 }
 
 async fn smart_fill(
+    paths: &Paths,
+    bench_name: &str,
+    mission_name: &str,
     cdp: &mut CdpClient,
     sid: &str,
     state: &mut MissionState,
@@ -1697,6 +1831,26 @@ async fn smart_fill(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("node_unavailable"))?
         .to_string();
+
+    // Glide the live agent cursor to the field being filled!
+    if let Ok(rect_res) = cdp
+        .call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": obj_id,
+                "functionDeclaration": "function(){const r=this.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2};}",
+                "returnByValue": true
+            }),
+            Some(sid),
+        )
+        .await
+        && let (Some(cx), Some(cy)) = (
+            rect_res.pointer("/result/value/x").and_then(|v| v.as_f64()),
+            rect_res.pointer("/result/value/y").and_then(|v| v.as_f64()),
+        )
+    {
+        show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "preenchendo", Some((cx, cy)), true).await;
+    }
 
     cdp.call("DOM.focus", json!({ "backendNodeId": backend }), Some(sid))
         .await?;
