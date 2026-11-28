@@ -230,6 +230,14 @@ pub fn focus_workspace(workspace_id: i32) -> Result<()> {
     Ok(())
 }
 
+pub fn close_active_window() -> Result<()> {
+    if eval_lua("hl.dispatch(hl.dsp.window.close())").is_ok() {
+        return Ok(());
+    }
+    dispatch("killactive")?;
+    Ok(())
+}
+
 /// Switch all monitors to a yakumy.station Station number if Station is active,
 /// or fall back to focusing each workspace of the station.
 pub fn switch_station(station_num: u32, workspaces: &[i32]) -> Result<()> {

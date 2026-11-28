@@ -151,12 +151,12 @@ pub fn close_here(paths: &Paths) -> Result<Value> {
             if name != crate::config::VAULT {
                 let _ = bench::close_browser(paths, name);
             }
-            let _ = hypr::dispatch("killactive");
+            let _ = hypr::close_active_window();
             return Ok(json!({ "released": name, "profile_preserved": true }));
         }
         bench::stop(paths, name, false)?;
         return Ok(json!({ "stopped": name }));
     }
-    hypr::dispatch("killactive")?;
+    hypr::close_active_window()?;
     Ok(json!({ "closed": "window" }))
 }
