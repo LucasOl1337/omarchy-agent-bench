@@ -1,63 +1,51 @@
-# omarchy-agent-bench
+# omarchy-agent-bench (v2 — Rust)
 
-**Bancadas X11 aninhadas para agentes de IA no [Omarchy](https://omarchy.org) / Hyprland. Os workspaces 1–5 continuam seus.**
+**Dê aos agentes de IA o próprio desktop X11 isolado no [Omarchy](https://omarchy.org) / Hyprland + Station — sem nunca roubar seu mouse, seu foco nem sua GPU dedicada.**
 
-[English](README.md) · [Por quê](docs/why.md) · [Instalação](docs/install.md) · [Convivência](docs/coexistence.md) · [CDP e CUA](docs/cdp-and-cua.md) · [Arquitetura](docs/architecture.md)
+[English](README.md) · [Legado v1 (Python)](legacy/README.md) · [Docs](docs/)
 
-Agentes de código no desktop pessoal pegam o mouse, abrem aba no Chromium humano e disparam `hyprctl dispatch workspace`. Aqui cada tarefa concorrente ganha uma **bancada nomeada**: display Xvnc, Openbox, perfil Chromium, D-Bus, clipboard e CDP próprios. O viewer TigerVNC fica num **workspace reservado (6–11)** para você acompanhar sem o agente puxar o ponteiro.
+## O que mudou na v2 (Rust)
 
-É isolamento de **tela e entrada**, não uma sandbox de segurança. O agente continua vendo seus arquivos.
+A v2 substitui a pilha Python v1 por um **binário único multicall em Rust** (`~5,4 MiB`, zero dependência dinâmica de OpenSSL/`libseccomp`) + um **widget nativo QML/JS** (`lol.benches`) para a barra do Omarchy / `yakumy.station`.
 
-## O que vem
+| Métrica | Legado v1 (Python) | v2 (Rust) | Ganho |
+| --- | --- | --- | --- |
+| CPU ociosa do `agent-bench-views` (janela 5 s) | `53,0 ms` | **`0,08 ms`** | **~662× menor** |
+| RAM do `agent-bench-views` | `34,9 MiB` | **`2,48 MiB`** | **14× menor** |
+| Startup CLI (`--help` / `profiles`) | `114–215 ms` | **`1,3–1,6 ms`** | **70–134× mais rápido** |
+| `ensure` (quente) / `cdp` (quente) | ~180–200 ms | **`1,9 ms` / `3,1 ms`** | **~65–95× mais rápido** |
+| `agent-bench-web observe` | ~260 ms | **`4–21 ms`** | **12–65× mais rápido** |
+| `agent-bench-mcp` (init + 23 tools + chamada) | >1.200 ms | **`33,6 ms`** | **>35× mais rápido** |
+| Uso da RTX 4070 pelas bancadas | 0 | **0 (100% iGPU)** | Isolada |
 
-| Peça | Função |
-| --- | --- |
-| `agent-bench` | CLI: `ensure`, `cdp`, `browser`, `exec`, `keep`, `gc`, `fila` (uma vaga pesada de 3D/vídeo por vez), … |
-| `agent-bench-mcp` | Um MCP stdio para todos os harnesses: `bench_ensure`, `bench_cdp`, CUA com `bench=` |
-| Workspaces **6–11** | Persistentes para os viewers. Nunca 12+ (o Hyprland abre esse número no monitor focado) |
-| Workspaces **1–5** | Sessão humana. `hyprctl -j` só leitura. Sem grim, ydotool ou computer-use aí |
-| Skills | Agent Skills: convivência, operação da bancada, receita de login persistente |
+### Destaques
 
-Um Xvnc vazio é barato (~80–140 MiB, ~0,3 s). O custo é o Chromium. Bancadas sobem sob demanda. Após 15 min sem comandos de agente, o supervisor encerra a bancada, salvo controle humano, operação protegida, cliente CDP conectado, tarefa nativa presente ou vaga pesada válida. Abas esquecidas e apps Electron parados não seguram a bancada. O encerramento automático preserva todos os perfis; `agent-bench keep NOME` grava `.keep` para o GC de disco não apagar o login. Veja [retenção de sessões](docs/session-retention.md).
+- **Station dedicada nos 3 monitores (`yakumy.station` + Hyprland Lua IPC)**: o `cofre` fica automaticamente no monitor ultrawide central e as demais bancadas se distribuem nos laterais. Registra `hl.window_rule` (`workspace N silent`, `no_initial_focus = true`) antes de abrir o `vncviewer`, garantindo que a janela **nunca pisque no seu workspace ativo**.
+- **Cursor visual ao vivo do agente + modo Coop**: o `agent-bench-web` desenha uma seta colorida estilo multiplayer com o **nome/origem do agente, missão e ação** + onda no ponto clicado + selo de modo (`Agente` / `Coop` / `Pausado`), totalmente `pointer-events: none`, ocultado em screenshots e trazendo automaticamente a janela ativa para frente no modo `agente`. Focar uma bancada ativa `coop` na hora (seu mouse funciona junto com o agente); `Super+Alt+A` pausa/retoma (`humano` ↔ `coop`).
+- **Web turbinada (`agent-bench-web`)**: `auto-wait`, clique inteligente em SPAs (promove `StaticText` para o `parentElement` clicável + hit-test de 5 pontos), `batch` multi-passo na mesma sessão CDP, Set-of-Marks (`screenshot --marks` + `click --mark N`), iframes/OOPIFs (`frames`), checkpoints `keep-tab` preservados em restart do Chromium (`browser_restarted: true`) e proteção `sent_here`/`repeat_send`.
+- **Catálogo de perfis reutilizáveis**: `cofre` como padrão compartilhado + perfis dedicados salvos sob demanda (`agent-bench profile-save NOME "descrição" --tag ...`) + limpeza automática de perfis descartáveis (`.efemero`) no `stop`.
+- **MCP + CUA + Seccomp + Fila pesada de GPU**: `agent-bench-mcp` multiplexa `bench_*` e `cua-driver` com `NativeGuard` (PID/cgroup v2) e filtro BPF seccomp nativo em Rust bloqueando `UI_DEV_CREATE` (`EPERM`); `agent-bench fila` protege jogos humanos (`/run/user/UID/humano-jogando`) e VRAM livre.
 
-## Uso
+## Estrutura do repositório
 
-Precisa de sessão Omarchy ou Hyprland, Python 3, systemd --user, TigerVNC (`Xvnc` + `vncviewer`), Openbox, Chromium, xdotool, xclip, xterm.
+```text
+rust/                                # Binário único multicall v2 (agent-bench, agent-bench-web, agent-bench-mcp, fila-promotor)
+contrib/omarchy/plugin/lol.benches/  # Widget nativo QML para a barra do Omarchy / Station
+contrib/openbox/openbox.xml          # Configuração mínima do Openbox dentro do Xvnc
+install.sh                           # Instalador v2 (compila, instala atômico, systemd, widget QML)
+legacy/                              # Implementação anterior v1 em Python preservada
+```
 
-```sh
-git clone https://github.com/LucasOl1337/omarchy-agent-bench.git
-cd omarchy-agent-bench
+## Instalação rápida
+
+```bash
+# PC com 3 monitores e Station dedicada (ex.: Station 9):
+./install.sh --station 9
+
+# Notebook ou workspaces clássicos:
 ./install.sh
+
+# Conferir saúde, GPU integrada e layout:
+agent-bench doctor
+agent-bench versao
 ```
-
-O instalador copia para `~/.local/share/omarchy-agent-bench`, liga `~/.local/bin/agent-bench`, habilita `agent-bench-views.service` e acrescenta `require("hypr.agent-bench")` no `hyprland.lua` (com backup). **Não** reinicia bancadas que já estavam rodando.
-
-```sh
-agent-bench ensure demo
-agent-bench browser-status demo
-agent-bench cdp demo
-agent-bench browser demo https://example.com
-```
-
-Os comandos de navegador exigem que `desktop/sessions/demo/chromium/Default` já tenha sido preparado para essa bancada. Eles validam o PID e o cgroup antes de expor CDP; não copiam cookies, não criam perfil vazio e não usam o Chromium humano como fallback.
-
-Abra **Bancada dos agentes** no launcher para mostrar a tela ou assumir o controle. O pacote não instala atalhos de workspace/`visit`: uma troca comum de workspace só mostra a bancada e mantém a entrada do agente ativa. Para entrar e assumir, o **humano** pode executar `agent-bench visit demo` (ou `agent-bench visit 6` quando houver uma bancada nesse workspace). O comando foca a viewer e solicita mouse/teclado; agentes não devem usá-lo para mover o foco humano.
-
-No Omarchy 4.5 (workspaces por monitor), os atalhos **Super+F1** … **Super+F5** chamam `visit 6` … `visit 10` (as posições das bancadas no monitor configurado) e assumem o controle; Super+1…0 continuam do Omarchy. No 4.0 eram **Super+6** … **Super+0** e **Super+Ctrl+0** (11). Outras instalações dependem dos seus próprios binds; **Super+Alt+A** só assume quando configurado. Ao deixar o workspace da bancada em todos os monitores, o controle é devolvido automaticamente. O clipboard permanece separado. Veja [convivência](docs/coexistence.md).
-
-Ligue o harness no MCP multiplexado (`contrib/mcp/`). Formulários: CDP/Playwright no endpoint da bancada. Para pixels e teclas, prefira `bench_exec` ou `agent-bench exec NOME -- xdotool ...` no DISPLAY exclusivo da bancada. AT-SPI continua disponível para controles semânticos compatíveis. CUA pixels exige cliente novo com proteção de inicialização do driver comprovada; veja [isolamento nativo](docs/native-isolation.md). Não use `hyprctl dispatch workspace`. Não dê `stop` no meio de um formulário.
-
-Para controlar o navegador por referências de elementos e leitura semântica, use `bench_web` no MCP ou a CLI `agent-bench-web`; veja [controle de navegador](docs/semantic-browser.md).
-
-Copie `skills/` para o hub que o seu harness já carrega. Três skills: `human-agent-coexistence`, `agent-bench`, `named-login-bench`.
-
-## O que isto não é
-
-Não é VM nem container. Não foi validado para GPU, Wayland exclusivo ou jogos. Não é o repositório [omarchy-agents](https://github.com/LucasOl1337/omarchy-agents) (aquele é o painel da waybar).
-
-```sh
-cd desktop
-python3 -m unittest discover -s . -p 'test_*.py'
-```
-
-MIT. Issues e PRs que ajudem outras pessoas no Omarchy a conviver com agentes são bem-vindos.

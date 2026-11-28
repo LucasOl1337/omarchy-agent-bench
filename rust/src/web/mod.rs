@@ -1684,6 +1684,13 @@ async fn show_agent_cursor(
 ) {
     let actor = crate::control::infer_owner();
     let (mode, _) = crate::control::mode_of(paths, bench_name);
+    // Keep the active agent window on top inside Openbox when observing in `agente` mode
+    // so a second Chromium window never works invisibly behind an older tab!
+    if mode == crate::control::ControlMode::Agente
+        && (coords.is_some() || action_label == "abriu página" || action_label == "navegou")
+    {
+        let _ = cdp.call("Page.bringToFront", json!({}), Some(sid)).await;
+    }
     let mode_text = match mode {
         crate::control::ControlMode::Coop => "🤝 Coop · seu mouse liberado",
         crate::control::ControlMode::Humano => "⏸ Pausado · controle seu",

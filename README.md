@@ -1,121 +1,79 @@
-# omarchy-agent-bench
+# omarchy-agent-bench (v2 — Rust)
 
-**Give AI agents their own nested X11 desktop on [Omarchy](https://omarchy.org) / Hyprland. You keep workspaces 1–5.**
+**Give AI agents their own isolated X11 desktops on [Omarchy](https://omarchy.org) / Hyprland + Station — without ever touching your mouse, focus, or discrete GPU.**
 
-[Português](README.pt-BR.md) · [Why](docs/why.md) · [Install](docs/install.md) · [Coexistence](docs/coexistence.md) · [CDP and CUA](docs/cdp-and-cua.md) · [Architecture](docs/architecture.md)
+[Português](README.pt-BR.md) · [Legacy Python v1](legacy/README.md) · [Docs](docs/)
 
-Coding agents on a personal Linux desktop keep stealing the mouse, opening tabs in the human Chromium, and firing `hyprctl dispatch workspace`. This project is the other way: each concurrent task gets a **named bench** — its own Xvnc display, Openbox, Chromium profile, D-Bus, clipboard, and CDP endpoint. A TigerVNC viewer sits on a **reserved agent workspace (6–11)** so you can watch without the agent warping your pointer.
+## What's new in v2 (Rust)
 
-It is isolation of **display and input**, not a security sandbox. The agent still sees your files.
+`omarchy-agent-bench` v2 replaces the multi-script Python v1 stack with a **single multicall Rust binary** (`~5.4 MiB`, zero OpenSSL / `libseccomp` dynamic deps) plus a **native QML/JS Omarchy/Station bar widget** (`lol.benches`).
 
-## What you get
+| Metric | Legacy v1 (Python) | v2 (Rust) | Gain |
+| --- | --- | --- | --- |
+| `agent-bench-views` idle CPU (5s window) | `53.0 ms` | **`0.08 ms`** | **~662× less** |
+| `agent-bench-views` RAM | `34.9 MiB` | **`2.48 MiB`** | **14× less** |
+| CLI startup (`--help` / `profiles`) | `114–215 ms` | **`1.3–1.6 ms`** | **70–134× faster** |
+| `ensure` (warm) / `cdp` (warm) | ~180–200 ms | **`1.9 ms` / `3.1 ms`** | **~65–95× faster** |
+| `agent-bench-web observe` | ~260 ms | **`4–21 ms`** | **12–65× faster** |
+| `agent-bench-mcp` (init + 23 tools + call) | >1,200 ms | **`33.6 ms`** | **>35× faster** |
+| Discrete GPU (RTX 4070) usage by benches | 0 | **0 (100% iGPU)** | Isolated |
 
-| Piece | Role |
-| --- | --- |
-| `agent-bench` | CLI: `ensure`, `cdp`, `browser`, `exec`, `keep`, `gc`, `fila` (up to 2 heavy 3D/video slots, the second only with 9 GB of free VRAM), … |
-| `agent-bench-mcp` | One stdio MCP for every harness: `bench_ensure`, `bench_cdp`, CUA with `bench=` |
-| `agent-bench-web` / `bench_web` | Browser accessibility snapshots, element refs, Unicode fill and tab ownership; CLI and MCP, no browser extension |
-| `agent-bench-profile` | Prepare a bench's initial persistent profile from the offline agent seed; dry-run by default |
-| Workspaces **6–11** | Persistent Hyprland workspaces for viewers. Never 12+ (that workspace is born on the focused monitor) |
-| Workspaces **1–5** | Human session. Read-only `hyprctl -j` is fine. No grim, ydotool, or computer-use there |
-| Skills | Drop-in Agent Skills: coexistence, bench operations, persistent-login recipe |
+### Highlights
 
-An empty Xvnc is cheap (~80–140 MiB, ~0.3 s). The cost is Chromium. Benches start on demand. After 15 minutes without agent commands, the reaper stops a bench unless the human is controlling it, an input operation or CDP client is active, a native job remains, or a heavy-work lease is valid. Leftover tabs and idle Electron apps do not pin it. Automatic stops preserve every Chromium profile; `agent-bench keep NAME` writes `.keep` so disk GC leaves logins alone. See [session retention](docs/session-retention.md).
+- **Dedicated Multi-Monitor Station (`yakumy.station` + Hyprland Lua IPC)**: runs natively on a dedicated Station (e.g. Station 8 or 9 across 3 monitors). `cofre` automatically binds to the center ultrawide monitor while other benches balance across lateral monitors. Uses Hyprland Lua `hl.window_rule` (`workspace N silent`, `no_initial_focus = true`) before spawning `vncviewer`, so viewers **never flash on your active workspace**.
+- **Live Multiplayer Agent Cursor + Coop Mode**: `agent-bench-web` renders a non-intrusive (`pointer-events: none`) colored cursor arrow + agent origin/mission pill + click ripple + mode badge directly in Chromium, auto-hiding during screenshots and bringing the active agent window to front in `agente` mode. Focusing a viewer automatically enables `coop` (your physical mouse works alongside the agent); `Super+Alt+A` toggles `coop` ↔ `humano` (paused).
+- **Turbocharged `agent-bench-web`**: auto-wait, SPA smart-click (promotes `StaticText` nodes to clickable parents + 5-point hit-test), `batch` multi-step execution on one warm CDP connection, Set-of-Marks (`screenshot --marks` + `click --mark N`), OOPIF iframe discovery (`frames`), resilient 24h `keep-tab` checkpoints across Chromium restarts (`browser_restarted: true`), and `sent_here`/`repeat_send` anti-resubmit protection.
+- **Reusable Named Profiles (`profiles`, `profile-save`, `profile-rm`)**: keep `cofre` as the shared vault, save reusable dedicated profiles on demand (e.g. `cofre-dr-gustavo`, `cofre-yt-x`), and auto-clean disposable `.efemero` profiles on `stop`.
+- **Multiplexed MCP + CUA + Seccomp + Heavy GPU Queue**: `agent-bench-mcp` integrates `cua-driver` with PID/cgroup v2 `NativeGuard` and a pure-Rust Linux x86_64 BPF seccomp filter blocking `ioctl(..., UI_DEV_CREATE)` (`EPERM`); `agent-bench fila` manages heavy 3D/video jobs with `CPUQuota`, VRAM checks, and `/run/user/UID/humano-jogando` game protection.
 
-```mermaid
-flowchart LR
-  H[You on Omarchy 1-5]
-  T[Cursor · Claude · Codex · Hermes]
-  G[agent-bench]
-  A[Bench login-app]
-  B[Bench ui-test]
-  V6[Viewer ws 6]
-  V7[Viewer ws 7]
-  T --> G
-  G --> A
-  G --> B
-  A --> V6
-  B --> V7
-  H -->|watch or take control| V6
-  H -->|watch or take control| V7
+## Repository layout
+
+```text
+rust/                                # Rust v2 single multicall binary (agent-bench, agent-bench-web, agent-bench-mcp, fila-promotor)
+contrib/omarchy/plugin/lol.benches/  # Native Quickshell/Omarchy bar widget
+contrib/openbox/openbox.xml          # Minimal Openbox config for nested Xvnc sessions
+install.sh                           # v2 installer (builds if needed, atomic install, systemd units, QML widget)
+legacy/                              # Archived Python v1 implementation
 ```
 
-## Try it
+## Quick install
 
-Needs an Omarchy or Hyprland user session, Python 3, systemd --user, TigerVNC (`Xvnc` + `vncviewer`), Openbox, Chromium, xdotool, xclip, xterm.
+```bash
+# Build and install v2 on a 3-monitor Station setup (e.g. Station 9):
+./install.sh --station 9
 
-```sh
-git clone https://github.com/LucasOl1337/omarchy-agent-bench.git
-cd omarchy-agent-bench
+# Or on a single-screen laptop / classic workspaces:
 ./install.sh
+
+# Verify health, GPU isolation, and Station layout:
+agent-bench doctor
+agent-bench versao
 ```
 
-The installer copies into `~/.local/share/omarchy-agent-bench`, links `~/.local/bin/agent-bench`, enables `agent-bench-views.service`, and appends `require("hypr.agent-bench")` to `~/.config/hypr/hyprland.lua` (with a timestamped backup). It does **not** restart benches that are already running.
+### Recommended Hyprland bindings (`~/.config/hypr/bindings.lua`)
 
-```sh
-agent-bench ensure demo
-agent-bench browser-status demo
-agent-bench cdp demo
-agent-bench browser demo https://example.com
-agent-bench screenshot demo /tmp/demo.png
-agent-bench list
+```lua
+o.bind("SUPER + ALT + B", "Bancadas dos agentes", "~/.local/bin/agent-bench visit")
+o.bind("SUPER + ALT + A", "Bancada: alternar Coop/Pausa", "~/.local/bin/agent-bench toggle-control --here")
+o.bind("SUPER + ALT + P", "Bancada: espiar/devolver cofre", "~/.local/bin/agent-bench peek cofre")
 ```
 
-Browser commands require an already prepared `desktop/sessions/demo/chromium/Default` for that bench. They validate the PID and cgroup before exposing CDP; they do not copy cookies, create an empty profile, or fall back to the human Chromium.
+## Everyday commands
 
-When the official agent seed is already prepared and offline, inspect
-`agent-bench-profile prepare demo`, then use `--apply` for the first copy.
-Existing destinations are preserved. See [profile preparation](docs/profile-provisioning.md)
-for the consistency checks and authentication limits.
+```bash
+# Reusable profiles
+agent-bench profile-save cofre-projeto "Descrição curta" --tag projeto
+agent-bench profiles --query projeto
 
-Open **Agent benches** in the launcher to show a viewer or take control. The package does not install workspace/`visit` key bindings: an ordinary workspace switch only shows the bench and leaves agent input active. To enter and take control, the **human** can run `agent-bench visit demo` (or `agent-bench visit 6` when that workspace has one bench). This focuses the viewer and requests mouse/keyboard control; agents must not use it to move the human's focus.
+# Semantic web control
+agent-bench-web open --bench cofre --mission m1 --url https://example.com
+agent-bench-web observe --bench cofre --mission m1
+agent-bench-web screenshot --bench cofre --mission m1 --marks
+agent-bench-web click --bench cofre --mission m1 --mark 3
+agent-bench-web batch --bench cofre --mission m1 --steps-json '[...]'
+agent-bench-web finish --bench cofre --mission m1
 
-On Omarchy 4.5 (per-monitor workspaces), custom **Super+F1** … **Super+F5** invoke `visit 6` … `visit 10` (the bench slots on the configured monitor) and take control; Super+1…0 stay Omarchy's. On 4.0 the bindings were **Super+6** … **Super+0** and **Super+Ctrl+0** (11). Other installations depend on their own bindings; **Super+Alt+A** only takes control when configured. Leaving the bench workspace on all monitors gives control back automatically. Clipboard stays separate. See [coexistence](docs/coexistence.md).
-
-Point the harness at the multiplexed MCP (examples in [`contrib/mcp/`](contrib/mcp/)):
-
-```json
-{
-  "mcpServers": {
-    "agent-bench": { "command": "agent-bench-mcp" }
-  }
-}
+# Heavy GPU/3D queue
+agent-bench fila status
+agent-bench fila render-job rodar -- ./render.sh
 ```
-
-Then `bench_ensure` with `{ "bench": "demo" }`, `bench_cdp` for Playwright `connectOverCDP`, and CUA tools with `bench: "demo"`. Do not attach computer-use to the human compositor.
-
-## For agents
-
-Copy [`skills/`](skills/) into the skill hub your harness already loads (`~/.agents/skills`, Claude skills, Cursor skills, …). Three skills ship:
-
-1. **`human-agent-coexistence`** — visual work only on benches 6–11
-2. **`agent-bench`** — commands, MCP, hygiene, what never to do
-3. **`named-login-bench`** — stable names + `.keep` so cookies survive rounds
-
-```sh
-agent-bench ensure login-app
-agent-bench keep login-app 'recurring login'
-# later, same name:
-agent-bench cdp login-app
-```
-
-Forms: CDP / Playwright on the bench endpoint. For pixels and keys, prefer `bench_exec` or `agent-bench exec NAME -- xdotool ...` on the bench's exclusive DISPLAY. AT-SPI remains available for supported semantic controls. Pixel CUA requires a new client with proven driver startup protection; see [native isolation](docs/native-isolation.md). Do not `hyprctl dispatch workspace` — that switches the workspace under the human pointer. Do not `stop` a bench mid-form. Close your own finished tabs.
-
-For a shared semantic browser API across harnesses, see [browser control](docs/semantic-browser.md).
-The browser must already be prepared and running inside the bench. The CLI uses
-Python's `websocket-client`; it does not need Codex, Playwright or an extension.
-
-## What this is not
-
-- Not a VM and not a container. File access is the same as the user.
-- Not GPU / Wayland / game validated. The nested screen is 1600×1000 software-rendered X11.
-- Not [omarchy-agents](https://github.com/LucasOl1337/omarchy-agents) (that repo is the waybar agent panel). This repo is the nested desktop.
-
-## Development
-
-```sh
-cd desktop
-python3 -m unittest discover -s . -p 'test_*.py'
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). MIT license. Issues and PRs that help other Omarchy users coexist with agents are welcome.
