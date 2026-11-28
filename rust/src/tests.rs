@@ -208,3 +208,29 @@ fn http_local_get_json_reads_http11_keep_alive_immediately() {
     assert!(elapsed < Duration::from_millis(400), "hung waiting for keep-alive: {elapsed:?}");
     let _ = srv.join();
 }
+
+#[test]
+fn fila_allows_first_slot_on_low_vram_laptop_and_gates_second_slot() {
+    use crate::fila::{FilaState, Vaga, capacity_block_with_vram};
+
+    let cfg = BenchConfig::default();
+    let empty = FilaState::default();
+    // 1st slot MUST enter even on a laptop iGPU with 1511 MiB free VRAM
+    assert!(capacity_block_with_vram(&empty, &cfg, 1000.0, Some(1511)).is_none());
+
+    // 2nd slot MUST block with vram_insuficiente when free VRAM < 9000 MiB
+    let one_busy = FilaState {
+        vagas: vec![Vaga {
+            bench: "job1".into(),
+            motivo: "render".into(),
+            desde: 100.0,
+            renovado: 950.0,
+            automatico: false,
+        }],
+        espera: vec![],
+    };
+    let blk = capacity_block_with_vram(&one_busy, &cfg, 1000.0, Some(1511)).unwrap();
+    assert_eq!(blk.codigo, "vram_insuficiente");
+    // 2nd slot allowed once free VRAM >= 9000 MiB and warmup elapsed
+    assert!(capacity_block_with_vram(&one_busy, &cfg, 1000.0, Some(10500)).is_none());
+}

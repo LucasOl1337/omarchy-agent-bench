@@ -158,7 +158,12 @@ fn restore_quota_best_effort(bench: &str, cfg: &BenchConfig) {
     }
 }
 
-fn capacity_block(state: &FilaState, cfg: &BenchConfig, now: f64) -> Option<Bloqueio> {
+pub(crate) fn capacity_block_with_vram(
+    state: &FilaState,
+    cfg: &BenchConfig,
+    now: f64,
+    free_vram: Option<u64>,
+) -> Option<Bloqueio> {
     if state.vagas.len() >= cfg.heavy_slots {
         return Some(Bloqueio {
             codigo: "vagas_ocupadas".into(),
@@ -166,6 +171,9 @@ fn capacity_block(state: &FilaState, cfg: &BenchConfig, now: f64) -> Option<Bloq
             vram_livre_mib: None,
             vram_livre_min: None,
         });
+    }
+    if state.vagas.is_empty() {
+        return None;
     }
     if let Some(latest) = state.vagas.iter().map(|v| v.desde).reduce(f64::max)
         && now - latest < SUBIDA_SECS
@@ -177,7 +185,7 @@ fn capacity_block(state: &FilaState, cfg: &BenchConfig, now: f64) -> Option<Bloq
             vram_livre_min: None,
         });
     }
-    if let Some(free) = free_vram_mib()
+    if let Some(free) = free_vram
         && free < cfg.vram_min_free_mib
     {
         return Some(Bloqueio {
@@ -191,6 +199,10 @@ fn capacity_block(state: &FilaState, cfg: &BenchConfig, now: f64) -> Option<Bloq
         });
     }
     None
+}
+
+fn capacity_block(state: &FilaState, cfg: &BenchConfig, now: f64) -> Option<Bloqueio> {
+    capacity_block_with_vram(state, cfg, now, free_vram_mib())
 }
 
 fn cleanup(paths: &Paths, state: &mut FilaState, cfg: &BenchConfig, now: f64) {
