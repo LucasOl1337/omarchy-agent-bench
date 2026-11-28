@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -923,6 +923,7 @@ pub fn http_local_get_json(port: u16, path: &str, method: &str) -> Result<Value>
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_secs(2),
     )?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(
@@ -1141,8 +1142,6 @@ pub fn open_browser(
     let st = paths.bench_state(name);
     let _block = FileLock::exclusive(&st.join("browser.lock"))?;
     let profile = provide_bench_profile(paths, name)?;
-    let mut catalog = ProfileCatalog::load(paths);
-    catalog.touch_used(paths, name);
 
     let mut snap = browser_snapshot(paths, name);
     if snap.status == "bloqueado" {
@@ -1155,6 +1154,8 @@ pub fn open_browser(
         }
     }
     if snap.status != "conectado" {
+        let mut catalog = ProfileCatalog::load(paths);
+        catalog.touch_used(paths, name);
         if snap.pid.is_some() {
             bail!("Chromium da bancada está aberto sem CDP. Preserve a sessão.");
         }
@@ -1210,11 +1211,14 @@ pub fn open_browser(
     if snap.status != "conectado" {
         bail!("Chromium não expôs CDP dentro da bancada em 30s.");
     }
+    if urls.is_empty() {
+        return Ok(snap);
+    }
     for url in urls {
         let encoded = url::form_urlencoded::byte_serialize(url.as_bytes()).collect::<String>();
         let _ = http_local_get_json(port, &format!("/json/new?{encoded}"), "PUT");
     }
-    Ok(browser_snapshot(paths, name))
+    Ok(snap)
 }
 
 /// Unit `ExecStop`: cleanly SIGTERM Chromium so cookies flush before Xvnc dies,
@@ -1327,31 +1331,43 @@ pub fn list_benches(paths: &Paths) -> Vec<Value> {
     found
 }
 
+fn bin_in_path(name: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Sanitized diagnostic report for a bench and host stack (never leaks page URLs or credentials).
 pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
     let name = validate_name(name)?;
-    let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| (m.name, m.width, m.height, m.description))
-        .collect();
-    let layout = crate::config::resolve_layout(paths, cfg, &live_mons);
+    let views_layout = views_rpc(paths, "layout", "").ok();
+    let views_alive = views_layout.is_some();
+    let layout: crate::config::WorkspaceLayout = views_layout
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(|| {
+            let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| (m.name, m.width, m.height, m.description))
+                .collect();
+            crate::config::resolve_layout(paths, cfg, &live_mons)
+        });
     let render = detect_integrated_gpu();
-    let views_alive = views_rpc(paths, "layout", "").is_ok();
     let bins = ["Xvnc", "openbox", "chromium", "vncviewer", "xdotool", "xclip"];
-    let missing_bins: Vec<&str> = bins
-        .iter()
-        .copied()
-        .filter(|b| {
-            !Command::new("sh")
-                .args(["-c", &format!("command -v {b} >/dev/null 2>&1")])
-                .status()
-                .is_ok_and(|s| s.success())
-        })
-        .collect();
+    let missing_bins: Vec<&str> = bins.iter().copied().filter(|b| !bin_in_path(b)).collect();
     let catalog = ProfileCatalog::load(paths);
 
-    let info = bench_rpc(paths, &name, &json!({ "action": "status", "refresh_geometry": true }), 2).ok();
+    let info = bench_rpc(paths, &name, &json!({ "action": "status" }), 2).ok();
     let running = info.is_some();
     let view = views_rpc(paths, "status", &name).unwrap_or_else(|_| json!({}));
     let ws = view.get("workspace").and_then(|v| v.as_i64()).map(|v| v as i32);
@@ -1391,12 +1407,27 @@ pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
 
 fn recent_sanitized_errors(paths: &Paths, name: &str, max: usize) -> Vec<Value> {
     let path = paths.bench_state(name).join("web-events.ndjson");
-    let Ok(file) = fs::File::open(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let reader = BufReader::new(file);
+    // Tail-only scan (last 64 KiB): O(1) even when web-events.ndjson approaches 2 MiB rotation limit!
+    let mut skip_first = false;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > 65_536
+        && file.seek(SeekFrom::Start(meta.len() - 65_536)).is_ok()
+    {
+        skip_first = true;
+    }
+    let mut reader = BufReader::new(file);
+    if skip_first {
+        let mut discard = String::new();
+        let _ = reader.read_line(&mut discard);
+    }
     let mut errs = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
+        if !line.contains("error_reconcile") {
+            continue;
+        }
         if let Ok(row) = serde_json::from_str::<Value>(&line)
             && row.get("outcome").and_then(|v| v.as_str()) == Some("error_reconcile")
         {

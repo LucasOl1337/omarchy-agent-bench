@@ -210,6 +210,14 @@ enum Cmd {
         dx: Option<f64>,
         #[arg(long)]
         dy: Option<f64>,
+        #[arg(long)]
+        vault_item: Option<String>,
+        #[arg(long)]
+        vault_profile: Option<String>,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        field: Option<String>,
     },
     /// Show installed engine version, GPU target, and Station layout
     Versao,
@@ -605,6 +613,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             y,
             dx,
             dy,
+            vault_item,
+            vault_profile,
+            origin,
+            field,
         } => {
             let started = Instant::now();
             let mut map = serde_json::Map::new();
@@ -639,6 +651,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             if let Some(v) = y { map.insert("y".into(), json!(v)); }
             if let Some(v) = dx { map.insert("dx".into(), json!(v)); }
             if let Some(v) = dy { map.insert("dy".into(), json!(v)); }
+            if let Some(v) = vault_item { map.insert("vault_item".into(), json!(v)); }
+            if let Some(v) = vault_profile { map.insert("vault_profile".into(), json!(v)); }
+            if let Some(v) = origin { map.insert("origin".into(), json!(v)); }
+            if let Some(v) = field { map.insert("field".into(), json!(v)); }
 
             match web::run(paths, Value::Object(map)).await {
                 Ok(mut val) => {

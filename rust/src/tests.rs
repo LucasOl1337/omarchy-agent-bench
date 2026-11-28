@@ -234,3 +234,38 @@ fn fila_allows_first_slot_on_low_vram_laptop_and_gates_second_slot() {
     // 2nd slot allowed once free VRAM >= 9000 MiB and warmup elapsed
     assert!(capacity_block_with_vram(&one_busy, &cfg, 1000.0, Some(10500)).is_none());
 }
+
+#[test]
+fn fill_secret_validates_exact_origin_and_blocks_http_or_spoof() {
+    use crate::web::validate_secret_origin;
+
+    assert_eq!(
+        validate_secret_origin("https://memed.com.br/accounts/sign-in", "memed.com.br").unwrap(),
+        "memed.com.br"
+    );
+    assert_eq!(
+        validate_secret_origin("https://memed.com.br/accounts/sign-in", "https://memed.com.br").unwrap(),
+        "memed.com.br"
+    );
+    assert_eq!(
+        validate_secret_origin("http://127.0.0.1:8080/login", "127.0.0.1").unwrap(),
+        "127.0.0.1"
+    );
+    // Reject plain HTTP for remote domains
+    assert!(
+        validate_secret_origin("http://memed.com.br/login", "memed.com.br")
+            .unwrap_err()
+            .to_string()
+            .contains("origin_insecure")
+    );
+    assert!(validate_secret_origin("https://memed.com.br/login", "http://memed.com.br").is_err());
+    // Reject spoofed prefix/subdomain or mismatched host with origin_mismatch
+    assert!(
+        validate_secret_origin("http://127.0.0.1:8080/login", "https://evil.com")
+            .unwrap_err()
+            .to_string()
+            .contains("origin_mismatch")
+    );
+    assert!(validate_secret_origin("https://memed.com.br.evil.com/login", "memed.com.br").is_err());
+    assert!(validate_secret_origin("https://evil.com/memed.com.br", "memed.com.br").is_err());
+}

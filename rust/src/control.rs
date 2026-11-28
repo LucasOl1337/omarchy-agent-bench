@@ -306,12 +306,19 @@ pub fn claim_owner(paths: &Paths, name: &str, explicit: Option<&str>) -> Result<
     let actor = explicit
         .map(str::to_string)
         .unwrap_or_else(infer_owner);
+    let now = unix_now();
+    // Fast path: avoid locking + 2 atomic writes on every web command when same actor just acted!
+    if let Some(prev) = load_owner(paths, name)
+        && prev.last_actor == actor
+        && (now - prev.last_seen_at) < 30.0
+    {
+        return Ok(prev);
+    }
     let rt = paths.bench_runtime(name);
     let st = paths.bench_state(name);
     ensure_private_dir(&rt)?;
     ensure_private_dir(&st)?;
     let _lock = FileLock::exclusive(&st.join("owner.lock"))?;
-    let now = unix_now();
     let rec = match load_owner(paths, name) {
         Some(mut prev) => {
             prev.metadata_version = 2;

@@ -108,8 +108,9 @@ After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
-Type=simple
+Type=notify
 ExecStart=$bindir/agent-bench views
+TimeoutStartSec=15
 KillMode=control-group
 Restart=on-failure
 RestartSec=3

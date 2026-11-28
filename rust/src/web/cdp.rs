@@ -3,7 +3,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message,
+};
 
 pub struct CdpClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -16,9 +18,12 @@ impl CdpClient {
         if parsed.scheme() != "ws" || parsed.host_str() != Some("127.0.0.1") {
             bail!("endpoint_invalid: permitido apenas ws://127.0.0.1");
         }
-        let (ws, _) = tokio::time::timeout(Duration::from_secs(10), connect_async(ws_url))
-            .await
-            .map_err(|_| anyhow!("cdp_connect_timeout"))??;
+        let (ws, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_async_with_config(ws_url, None, true),
+        )
+        .await
+        .map_err(|_| anyhow!("cdp_connect_timeout"))??;
         Ok(Self { ws, seq: 0 })
     }
 
@@ -98,6 +103,24 @@ impl CdpClient {
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .ok_or_else(|| anyhow!("cdp_error: Target.attachToTarget sem sessionId"))
+    }
+
+    pub async fn fire_and_forget(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) {
+        self.seq += 1;
+        let mut msg = json!({
+            "id": self.seq,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = json!(sid);
+        }
+        let _ = self.ws.send(Message::Text(msg.to_string().into())).await;
     }
 
     pub async fn close(mut self) {

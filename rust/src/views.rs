@@ -166,6 +166,15 @@ impl Supervisor {
 
     fn ensure_viewer(&mut self, name: &str, reopen: bool) -> Result<Value> {
         let name = validate_name(name)?;
+        if let Some(child) = self.processes.get_mut(&name)
+            && matches!(child.try_wait(), Ok(None))
+            && let Some(e) = self.entries.get(&name)
+            && e.viewer_pid.is_some()
+            && self.layout.contains(e.workspace)
+            && self.paths.bench_runtime(&name).join("control.sock").exists()
+        {
+            return self.entry_reply(&name);
+        }
         let info = self.live_bench(&name)?;
         if !self.entries.contains_key(&name) {
             let (ws, mon) = self.pick_slot(&name);
@@ -181,6 +190,7 @@ impl Supervisor {
                 },
             );
             self.save_registry();
+            self.publish_bar();
         }
         if let Some(e) = self.entries.get(&name)
             && !self.layout.contains(e.workspace)
@@ -258,6 +268,7 @@ impl Supervisor {
                 entry.launched = true;
             }
             self.save_registry();
+            self.publish_bar();
 
             // Wait up to 4s for window to map, then silently move to target workspace if needed.
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -666,6 +677,10 @@ impl Supervisor {
                 .and_then(|e| serde_json::to_value(e).ok())
                 .unwrap_or_else(|| json!({}))),
             "layout" => Ok(serde_json::to_value(&self.layout).unwrap_or_else(|_| json!({}))),
+            "bar" => {
+                self.publish_bar();
+                Ok(json!({ "ok": true }))
+            }
             "refresh" => {
                 self.refresh_layout();
                 self.scan_benches();
@@ -676,7 +691,7 @@ impl Supervisor {
         };
         if matches!(
             action,
-            "ensure" | "dock" | "collaborate" | "coop" | "resume" | "toggle-control" | "peek"
+            "collaborate" | "coop" | "resume" | "toggle-control" | "peek"
         ) {
             self.publish_bar();
         }
@@ -704,6 +719,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
         s.scan_benches();
         s.publish_bar();
     }
+    notify_systemd_ready();
 
     // Event-driven Hyprland listener task (auto-reconnects if Hyprland restarts).
     let sup_hypr = Arc::clone(&sup);
@@ -801,4 +817,24 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
 
     let _ = fs::remove_file(&sock_path);
     Ok(())
+}
+
+/// Notify systemd (`Type=notify`) that `views.sock` is bound and ready to accept RPCs.
+fn notify_systemd_ready() {
+    use std::os::linux::net::SocketAddrExt;
+    let Ok(sock) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if sock.is_empty() {
+        return;
+    }
+    if let Ok(dgram) = std::os::unix::net::UnixDatagram::unbound() {
+        if let Some(abstract_name) = sock.strip_prefix('@') {
+            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name) {
+                let _ = dgram.send_to_addr(b"READY=1\n", &addr);
+            }
+        } else {
+            let _ = dgram.send_to(b"READY=1\n", sock);
+        }
+    }
 }

@@ -5,7 +5,7 @@ use crate::config::{
     MAX_AGENT_TABS, MAX_MISSION_TABS, Paths, atomic_write_private, ensure_private_dir,
     normalize_name, now_brt_iso, now_brt_stamp, unix_now, validate_name,
 };
-use crate::control::{FileLock, acquire_control, views_rpc};
+use crate::control::{FileLock, acquire_control};
 use crate::profiles::ProfileCatalog;
 use crate::web::cdp::CdpClient;
 use anyhow::{Result, anyhow, bail};
@@ -359,7 +359,6 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
 
     let _ctrl_lock = acquire_control(paths, &bench_name)?;
     let _ = crate::control::claim_owner(paths, &bench_name, None);
-    let _ = views_rpc(paths, "status", &bench_name);
 
     let missions_dir = paths.bench_state(&bench_name).join("web-missions");
     ensure_private_dir(&missions_dir)?;
@@ -402,14 +401,14 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
     let op_res = if raw_action == "batch" {
         execute_batch(paths, &mut cdp, &mut state, &bench_name, &mission_name, &args).await
     } else {
-        execute_single(paths, &mut cdp, &mut state, &bench_name, &mission_name, &args).await
+        execute_single(paths, &mut cdp, &mut state, &bench_name, &mission_name, &args, None).await
     };
 
     state.last_action = Some(raw_action.clone());
     state.last_updated = unix_now();
     let _ = atomic_write_private(&state_path, &serde_json::to_vec(&state)?);
     if matches!(raw_action.as_str(), "open" | "close" | "finish") {
-        let _ = crate::control::views_rpc(paths, "refresh", "");
+        let _ = crate::control::views_rpc(paths, "bar", "");
     }
     cdp.close().await;
 
@@ -457,7 +456,15 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
     }
 }
 
+#[derive(Default)]
+struct BatchCache {
+    tab: Option<String>,
+    sid: Option<String>,
+    tab_url: Option<String>,
+}
+
 /// Execute multiple web actions on ONE warm CDP WebSocket connection in a single turn!
+/// Reuses the attached CDP target session across consecutive same-tab steps.
 async fn execute_batch(
     paths: &Paths,
     cdp: &mut CdpClient,
@@ -475,6 +482,7 @@ async fn execute_batch(
     }
     let mut results = Vec::with_capacity(steps.len());
     let mut current_tab = args.get("tab").and_then(|v| v.as_str()).map(str::to_string);
+    let mut cache = BatchCache::default();
 
     for (idx, step) in steps.iter().enumerate() {
         let mut step_args = step.clone();
@@ -487,7 +495,17 @@ async fn execute_batch(
                 obj.insert("tab".into(), json!(t));
             }
         }
-        match execute_single(paths, cdp, state, bench_name, mission_name, &step_args).await {
+        match execute_single(
+            paths,
+            cdp,
+            state,
+            bench_name,
+            mission_name,
+            &step_args,
+            Some(&mut cache),
+        )
+        .await
+        {
             Ok(res) => {
                 if let Some(t) = res.get("tab").and_then(|v| v.as_str()) {
                     current_tab = Some(t.to_string());
@@ -520,203 +538,242 @@ async fn execute_single(
     bench_name: &str,
     mission_name: &str,
     args: &Value,
+    mut batch_cache: Option<&mut BatchCache>,
 ) -> Result<Value> {
     let action = args
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("action_invalid"))?;
 
-    let targets_raw = cdp
-        .call("Target.getTargets", json!({}), None)
-        .await?
-        .get("targetInfos")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let needs_target_scan = matches!(
+        action,
+        "tabs" | "hygiene" | "finish" | "open" | "close" | "popups" | "adopt" | "frames"
+    );
+    let requested_tab = args.get("tab").and_then(|v| v.as_str());
+    let can_reuse_session = !needs_target_scan
+        && batch_cache.as_ref().is_some_and(|c| {
+            c.sid.is_some()
+                && c.tab.is_some()
+                && (requested_tab.is_none() || requested_tab == c.tab.as_deref())
+        });
 
-    let mut live_all: HashMap<String, Value> = HashMap::new();
-    let mut live_pages: HashMap<String, Value> = HashMap::new();
-    for info in targets_raw {
-        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
-            if info.get("type").and_then(|v| v.as_str()) == Some("page") {
-                live_pages.insert(tid.to_string(), info.clone());
-            }
-            live_all.insert(tid.to_string(), info);
+    let (tab, mut sid, tab_url, live_all) = if can_reuse_session {
+        let c = batch_cache.as_ref().unwrap();
+        (
+            c.tab.clone().unwrap(),
+            c.sid.clone().unwrap(),
+            c.tab_url.clone(),
+            HashMap::new(),
+        )
+    } else {
+        if let Some(c) = batch_cache.as_deref_mut()
+            && needs_target_scan
+        {
+            *c = BatchCache::default();
         }
-    }
+        let targets_raw = cdp
+            .call("Target.getTargets", json!({}), None)
+            .await?
+            .get("targetInfos")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
 
-    match action {
-        "tabs" => {
-            let closed: Vec<String> = state
-                .tabs
-                .keys()
-                .filter(|t| !live_pages.contains_key(*t))
-                .cloned()
-                .collect();
-            for t in &closed {
-                state.tabs.remove(t);
+        let mut live_all: HashMap<String, Value> = HashMap::new();
+        let mut live_pages: HashMap<String, Value> = HashMap::new();
+        for info in targets_raw {
+            if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                if info.get("type").and_then(|v| v.as_str()) == Some("page") {
+                    live_pages.insert(tid.to_string(), info.clone());
+                }
+                live_all.insert(tid.to_string(), info);
             }
-            let tabs: Vec<Value> = state
-                .tabs
-                .iter()
-                .filter_map(|(t, rec)| {
-                    let info = live_pages.get(t)?;
-                    let mut row = json!({
-                        "tab": t,
-                        "url": info.get("url").and_then(|v| v.as_str()).unwrap_or(""),
-                        "title": info.get("title").and_then(|v| v.as_str()).unwrap_or(""),
-                    });
-                    if let Some(op) = &rec.opened_by {
-                        row["opened_by"] = json!(op);
-                    }
-                    Some(row)
-                })
-                .collect();
-            return Ok(json!({ "tabs": tabs, "closed": closed }));
         }
-        "hygiene" => {
-            let own: Vec<String> = state
-                .tabs
-                .keys()
-                .filter(|t| live_pages.contains_key(*t))
-                .cloned()
-                .collect();
-            let blank = live_pages
-                .values()
-                .filter(|v| v.get("url").and_then(|u| u.as_str()) == Some("about:blank"))
-                .count();
-            return Ok(json!({
-                "pages": live_pages.len(),
-                "blank": blank,
-                "own_tabs": own,
-                "mission_limit": MAX_MISSION_TABS,
-                "browser_limit": MAX_AGENT_TABS,
-            }));
-        }
-        "finish" => {
-            let keep: HashSet<String> = args
-                .get("keep_tabs")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let next_step = args
-                .get("next_step")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            if !keep.is_empty() && (reason.is_empty() || next_step.is_empty()) {
-                bail!("checkpoint_required: retained tabs require reason and next_step");
-            }
-            let mut closed = Vec::new();
-            let existing: Vec<String> = state.tabs.keys().cloned().collect();
-            for tab in existing {
-                if keep.contains(&tab) {
-                    if let Some(rec) = state.tabs.get_mut(&tab) {
-                        rec.checkpoint = Some(CheckpointData {
-                            reason: reason.to_string(),
-                            next_step: next_step.to_string(),
-                            at: unix_now(),
+
+        match action {
+            "tabs" => {
+                let closed: Vec<String> = state
+                    .tabs
+                    .keys()
+                    .filter(|t| !live_pages.contains_key(*t))
+                    .cloned()
+                    .collect();
+                for t in &closed {
+                    state.tabs.remove(t);
+                }
+                let tabs: Vec<Value> = state
+                    .tabs
+                    .iter()
+                    .filter_map(|(t, rec)| {
+                        let info = live_pages.get(t)?;
+                        let mut row = json!({
+                            "tab": t,
+                            "url": info.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                            "title": info.get("title").and_then(|v| v.as_str()).unwrap_or(""),
                         });
-                    }
-                    continue;
-                }
-                if live_pages.contains_key(&tab) {
-                    let _ = cdp
-                        .call("Target.closeTarget", json!({ "targetId": tab }), None)
-                        .await;
-                }
-                state.tabs.remove(&tab);
-                closed.push(tab);
+                        if let Some(op) = &rec.opened_by {
+                            row["opened_by"] = json!(op);
+                        }
+                        Some(row)
+                    })
+                    .collect();
+                return Ok(json!({ "tabs": tabs, "closed": closed }));
             }
-            let mut kept_vec: Vec<String> = keep.into_iter().collect();
-            kept_vec.sort();
-            return Ok(json!({
-                "closed": closed,
-                "kept": kept_vec,
-                "complete": kept_vec.is_empty(),
-            }));
-        }
-        "open" => {
-            let url = require_url(args.get("url").and_then(|v| v.as_str()).unwrap_or(""))?;
-            let own_live: Vec<String> = state
-                .tabs
-                .keys()
-                .filter(|t| live_pages.contains_key(*t))
-                .cloned()
-                .collect();
-            if let Some(same) = own_live.iter().find(|t| {
-                live_pages
-                    .get(*t)
-                    .and_then(|info| info.get("url"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|existing| same_page(&url, existing))
-            }) {
+            "hygiene" => {
+                let own: Vec<String> = state
+                    .tabs
+                    .keys()
+                    .filter(|t| live_pages.contains_key(*t))
+                    .cloned()
+                    .collect();
+                let blank = live_pages
+                    .values()
+                    .filter(|v| v.get("url").and_then(|u| u.as_str()) == Some("about:blank"))
+                    .count();
                 return Ok(json!({
-                    "tab": same,
-                    "reused": true,
-                    "effect": "unchanged",
-                    "next": "observe",
+                    "pages": live_pages.len(),
+                    "blank": blank,
+                    "own_tabs": own,
+                    "mission_limit": MAX_MISSION_TABS,
+                    "browser_limit": MAX_AGENT_TABS,
                 }));
             }
-            if own_live.len() >= MAX_MISSION_TABS {
-                bail!("mission_tab_quota: two owned tabs already live; navigate an existing tab or close one");
+            "finish" => {
+                let keep: HashSet<String> = args
+                    .get("keep_tabs")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let next_step = args
+                    .get("next_step")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !keep.is_empty() && (reason.is_empty() || next_step.is_empty()) {
+                    bail!("checkpoint_required: retained tabs require reason and next_step");
+                }
+                let mut closed = Vec::new();
+                let existing: Vec<String> = state.tabs.keys().cloned().collect();
+                for tab in existing {
+                    if keep.contains(&tab) {
+                        if let Some(rec) = state.tabs.get_mut(&tab) {
+                            rec.checkpoint = Some(CheckpointData {
+                                reason: reason.to_string(),
+                                next_step: next_step.to_string(),
+                                at: unix_now(),
+                            });
+                        }
+                        continue;
+                    }
+                    if live_pages.contains_key(&tab) {
+                        let _ = cdp
+                            .call("Target.closeTarget", json!({ "targetId": tab }), None)
+                            .await;
+                    }
+                    state.tabs.remove(&tab);
+                    closed.push(tab);
+                }
+                let mut kept_vec: Vec<String> = keep.into_iter().collect();
+                kept_vec.sort();
+                return Ok(json!({
+                    "closed": closed,
+                    "kept": kept_vec,
+                    "complete": kept_vec.is_empty(),
+                }));
             }
-            if live_pages.len() >= MAX_AGENT_TABS {
-                bail!(
-                    "tab_quota: {} pages already live in this browser (limit {})",
-                    live_pages.len(),
-                    MAX_AGENT_TABS
-                );
+            "open" => {
+                let url = require_url(args.get("url").and_then(|v| v.as_str()).unwrap_or(""))?;
+                let own_live: Vec<String> = state
+                    .tabs
+                    .keys()
+                    .filter(|t| live_pages.contains_key(*t))
+                    .cloned()
+                    .collect();
+                if let Some(same) = own_live.iter().find(|t| {
+                    live_pages
+                        .get(*t)
+                        .and_then(|info| info.get("url"))
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|existing| same_page(&url, existing))
+                }) {
+                    return Ok(json!({
+                        "tab": same,
+                        "reused": true,
+                        "effect": "unchanged",
+                        "next": "observe",
+                    }));
+                }
+                if own_live.len() >= MAX_MISSION_TABS {
+                    bail!("mission_tab_quota: two owned tabs already live; navigate an existing tab or close one");
+                }
+                if live_pages.len() >= MAX_AGENT_TABS {
+                    bail!(
+                        "tab_quota: {} pages already live in this browser (limit {})",
+                        live_pages.len(),
+                        MAX_AGENT_TABS
+                    );
+                }
+                // Pass target URL directly to Target.createTarget so Chromium starts fetching immediately
+                // in parallel with attach instead of double-navigating via about:blank!
+                let created = cdp
+                    .call(
+                        "Target.createTarget",
+                        json!({ "url": url, "newWindow": true }),
+                        None,
+                    )
+                    .await?;
+                let tab = created
+                    .get("targetId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("cdp_error: Target.createTarget sem targetId"))?
+                    .to_string();
+                state.tabs.insert(tab.clone(), TabRecord::default());
+                let sid = cdp.attach(&tab).await?;
+                wait_page_ready(cdp, &sid, Duration::from_millis(1200), Some(&url)).await;
+                show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "abriu página", None, false).await;
+                if let Some(c) = batch_cache {
+                    c.tab = Some(tab.clone());
+                    c.sid = Some(sid);
+                    c.tab_url = Some(url);
+                }
+                return Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }));
             }
-            let created = cdp
-                .call(
-                    "Target.createTarget",
-                    json!({ "url": "about:blank", "newWindow": true }),
-                    None,
-                )
-                .await?;
-            let tab = created
-                .get("targetId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow!("cdp_error: Target.createTarget sem targetId"))?
-                .to_string();
-            state.tabs.insert(tab.clone(), TabRecord::default());
-            let sid = cdp.attach(&tab).await?;
-            let nav = cdp
-                .call("Page.navigate", json!({ "url": url }), Some(&sid))
-                .await?;
-            if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
-                bail!("navigation_failed: {err}");
-            }
-            // Brief auto-settle so immediate `observe` rarely hits blank/loading frames!
-            wait_page_ready(cdp, &sid, Duration::from_millis(1200)).await;
-            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "abriu página", None, false).await;
-            return Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }));
+            _ => {}
         }
-        _ => {}
-    }
 
-    // Resolve tab (auto-select if mission owns exactly 1 live tab).
-    let tab = resolve_mission_tab(state, &live_pages, args.get("tab").and_then(|v| v.as_str()))?;
+        // Resolve tab (auto-select if mission owns exactly 1 live tab).
+        let tab = resolve_mission_tab(state, &live_pages, requested_tab)?;
 
-    if action == "close" {
-        let _ = cdp
-            .call("Target.closeTarget", json!({ "targetId": tab }), None)
-            .await;
-        state.tabs.remove(&tab);
-        return Ok(json!({ "tab": tab, "closed": true }));
-    }
+        if action == "close" {
+            let _ = cdp
+                .call("Target.closeTarget", json!({ "targetId": tab }), None)
+                .await;
+            state.tabs.remove(&tab);
+            return Ok(json!({ "tab": tab, "closed": true }));
+        }
 
-    if action == "popups" || action == "adopt" {
-        return operate_popups(state, &live_pages, &tab, action, args);
-    }
+        if action == "popups" || action == "adopt" {
+            return operate_popups(state, &live_pages, &tab, action, args);
+        }
 
-    let mut sid = cdp.attach(&tab).await?;
+        let sid = cdp.attach(&tab).await?;
+        let tab_url = live_pages
+            .get(&tab)
+            .and_then(|info| info.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(c) = batch_cache.as_deref_mut() {
+            c.tab = Some(tab.clone());
+            c.sid = Some(sid.clone());
+            c.tab_url = tab_url.clone();
+        }
+        (tab, sid, tab_url, live_all)
+    };
 
     if action == "whatsapp-state" {
         let expr = r#"(() => {
@@ -752,8 +809,11 @@ async fn execute_single(
         if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
             bail!("navigation_failed: {err}");
         }
-        wait_page_ready(cdp, &sid, Duration::from_millis(1200)).await;
+        wait_page_ready(cdp, &sid, Duration::from_millis(1200), Some(&url)).await;
         show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "navegou", None, false).await;
+        if let Some(c) = batch_cache {
+            c.tab_url = Some(url);
+        }
         return Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }));
     }
 
@@ -766,6 +826,7 @@ async fn execute_single(
         let query = args.get("query").and_then(|v| v.as_str()).map(str::to_lowercase);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let mut matched = false;
+        let mut poll_ms: u64 = 25;
         while tokio::time::Instant::now() < deadline {
             if let Some(ref q) = query {
                 let eval = cdp
@@ -799,7 +860,8 @@ async fn execute_single(
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(100);
         }
         return Ok(json!({ "tab": tab, "matched": matched, "waited": true }));
     }
@@ -831,20 +893,33 @@ async fn execute_single(
 
     match action {
         "observe" => {
-            show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "observando", None, false).await;
             observe_page(paths, bench_name, cdp, &sid, state, &tab, selected_frame_id.as_deref(), args).await
         }
         "read" => read_stored_snapshot(state, &tab, args),
         "screenshot" => take_screenshot(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
-        "click" => smart_click(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
+        "click" => {
+            smart_click(
+                paths,
+                bench_name,
+                mission_name,
+                cdp,
+                &sid,
+                state,
+                &tab,
+                tab_url.as_deref(),
+                args,
+            )
+            .await
+        }
         "fill" => smart_fill(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
+        "fill-secret" => smart_fill_secret(paths, bench_name, mission_name, cdp, &sid, state, &tab, args).await,
         "upload" => upload_files(cdp, &sid, state, &tab, args).await,
         "key" => {
             let key = args.get("key").and_then(|v| v.as_str()).unwrap_or("");
             show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, &format!("tecla {key}"), None, false).await;
             send_key(cdp, &sid, key).await?;
             if key == "Enter" {
-                record_send_marker(paths, bench_name, cdp, &sid).await;
+                record_send_marker(paths, bench_name, cdp, &sid, tab_url.as_deref()).await;
             }
             Ok(json!({ "tab": tab, "effect": "dispatched", "next": "observe" }))
         }
@@ -875,24 +950,34 @@ async fn execute_single(
     }
 }
 
-async fn wait_page_ready(cdp: &mut CdpClient, sid: &str, max_wait: Duration) {
+async fn wait_page_ready(
+    cdp: &mut CdpClient,
+    sid: &str,
+    max_wait: Duration,
+    expected_url: Option<&str>,
+) {
     let deadline = tokio::time::Instant::now() + max_wait;
+    let wait_non_blank = expected_url.is_some_and(|u| u != "about:blank");
+    let expr = if wait_non_blank {
+        "(document.readyState === 'interactive' || document.readyState === 'complete') && location.href !== 'about:blank'"
+    } else {
+        "document.readyState === 'interactive' || document.readyState === 'complete'"
+    };
+    let mut poll_ms: u64 = 20;
     while tokio::time::Instant::now() < deadline {
         if let Ok(res) = cdp
             .call(
                 "Runtime.evaluate",
-                json!({ "expression": "document.readyState", "returnByValue": true }),
+                json!({ "expression": expr, "returnByValue": true }),
                 Some(sid),
             )
             .await
-            && matches!(
-                res.pointer("/result/value").and_then(|v| v.as_str()),
-                Some("interactive" | "complete")
-            )
+            && res.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true)
         {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(80);
     }
 }
 
@@ -1501,6 +1586,7 @@ async fn smart_click(
     sid: &str,
     state: &mut MissionState,
     tab: &str,
+    tab_url: Option<&str>,
     args: &Value,
 ) -> Result<Value> {
     // Route 1: Click by Set-of-Marks number (`--mark 14`)
@@ -1516,7 +1602,8 @@ async fn smart_click(
             .ok_or_else(|| anyhow!("stale_mark: tire screenshot --marks antes de clicar na marca {mark_key}"))?;
         show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "clicando", Some((mark.x, mark.y)), true).await;
         dispatch_mouse_click(cdp, sid, mark.x, mark.y).await?;
-        let repeat_send = maybe_track_send_control(paths, bench_name, cdp, sid, &mark.name).await;
+        let repeat_send =
+            maybe_track_send_control(paths, bench_name, cdp, sid, tab_url, &mark.name).await;
         return Ok(json!({
             "tab": tab,
             "mark": mark_key,
@@ -1552,8 +1639,9 @@ async fn smart_click(
         .ok_or_else(|| anyhow!("node_unavailable: observe novamente"))?
         .to_string();
 
-    // Check connected & clickable (auto-promotes StaticText nodes to parentElement and accepts SPA clickables!).
-    let check = cdp
+    // Fused single-round-trip check: StaticText->parentElement promotion, connected/clickable check,
+    // instant scrollIntoView, geometry rect, and 5-point elementFromPoint hit-test in 1 CDP call!
+    let probe = cdp
         .call(
             "Runtime.callFunctionOn",
             json!({
@@ -1568,98 +1656,54 @@ async fn smart_click(
                         || !!el.closest('a,button,[role="button"],[role="link"],[onclick],[tabindex]:not([tabindex="-1"])');
                     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
                     const r = el.getBoundingClientRect();
-                    return { ok: true, clickable, rect: { x: r.left, y: r.top, w: r.width, h: r.height } };
+                    if (r.width <= 0 || r.height <= 0) return { ok: true, clickable, visible: false };
+                    const pts = [
+                        [r.left + r.width * 0.50, r.top + r.height * 0.50],
+                        [r.left + r.width * 0.25, r.top + r.height * 0.50],
+                        [r.left + r.width * 0.75, r.top + r.height * 0.50],
+                        [r.left + r.width * 0.50, r.top + r.height * 0.25],
+                        [r.left + r.width * 0.50, r.top + r.height * 0.75]
+                    ];
+                    const doc = el.ownerDocument;
+                    for (const [cx, cy] of pts) {
+                        const hit = doc.elementFromPoint(cx, cy);
+                        if (hit && (hit === el || el.contains(hit) || hit.contains(el))) {
+                            return { ok: true, clickable, visible: true, hit: true, x: cx, y: cy };
+                        }
+                    }
+                    return { ok: true, clickable, visible: true, hit: false };
                 }"#,
                 "returnByValue": true
             }),
             Some(sid),
         )
         .await?;
-    let check_val = check.pointer("/result/value").cloned().unwrap_or_default();
-    if check_val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+    cdp.fire_and_forget("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid))
+        .await;
+
+    let pv = probe.pointer("/result/value").cloned().unwrap_or_default();
+    if pv.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         bail!("node_unavailable: elemento desconectado ou desabilitado; rode observe");
     }
-    if !info.actionable && check_val.get("clickable").and_then(|v| v.as_bool()) != Some(true) {
+    if !info.actionable && pv.get("clickable").and_then(|v| v.as_bool()) != Some(true) {
         bail!("not_actionable: este elemento parece apenas texto; escolha o controle clicável ou use screenshot --marks");
     }
-
-    let _ = cdp
-        .call("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": backend }), Some(sid))
-        .await;
-
-    let (min_x, max_x, min_y, max_y) = match cdp
-        .call("DOM.getContentQuads", json!({ "backendNodeId": backend }), Some(sid))
-        .await
-        .ok()
-        .and_then(|v| v.get("quads")?.as_array()?.first()?.as_array().cloned())
-        .filter(|q| q.len() >= 8)
-    {
-        Some(first_quad) => {
-            let xs = [0, 2, 4, 6].map(|i| first_quad[i].as_f64().unwrap_or(0.0));
-            let ys = [1, 3, 5, 7].map(|i| first_quad[i].as_f64().unwrap_or(0.0));
-            (
-                xs.into_iter().fold(f64::INFINITY, f64::min),
-                xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
-                ys.into_iter().fold(f64::INFINITY, f64::min),
-                ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
-            )
-        }
-        None => {
-            let rx = check_val.pointer("/rect/x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let ry = check_val.pointer("/rect/y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let rw = check_val.pointer("/rect/w").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let rh = check_val.pointer("/rect/h").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if rw <= 0.0 || rh <= 0.0 {
-                bail!("not_visible: elemento fora da área visível");
-            }
-            (rx, rx + rw, ry, ry + rh)
-        }
-    };
-
-    // Multi-point probing (center first, then 4 interior quadrants) fixes false `target_obscured`!
-    let w = max_x - min_x;
-    let h = max_y - min_y;
-    let candidates = [
-        (min_x + w * 0.50, min_y + h * 0.50),
-        (min_x + w * 0.25, min_y + h * 0.50),
-        (min_x + w * 0.75, min_y + h * 0.50),
-        (min_x + w * 0.50, min_y + h * 0.25),
-        (min_x + w * 0.50, min_y + h * 0.75),
-    ];
-
-    let mut chosen: Option<(f64, f64)> = None;
-    for (cx, cy) in candidates {
-        let hit = cdp
-            .call(
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": obj_id,
-                    "functionDeclaration": "function(x,y){const el=this.nodeType===1?this:this.parentElement; const e=this.ownerDocument.elementFromPoint(x,y); return !!e && !!el && (e===el || el.contains(e) || e.contains(el));}",
-                    "arguments": [{ "value": cx }, { "value": cy }],
-                    "returnByValue": true
-                }),
-                Some(sid),
-            )
-            .await?;
-        if hit.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true) {
-            chosen = Some((cx, cy));
-            break;
-        }
+    if pv.get("visible").and_then(|v| v.as_bool()) != Some(true) {
+        bail!("not_visible: elemento fora da área visível");
     }
-    let _ = cdp
-        .call("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid))
-        .await;
-
-    let Some((x, y)) = chosen else {
+    if pv.get("hit").and_then(|v| v.as_bool()) != Some(true) {
         bail!("target_obscured: elemento coberto por sobreposição/modal; faça screenshot --marks");
-    };
+    }
+    let x = pv.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let y = pv.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
     show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "clicando", Some((x, y)), true).await;
     dispatch_mouse_click(cdp, sid, x, y).await?;
     if let Some(rec) = state.tabs.get_mut(tab) {
         rec.used_backends.push(backend);
     }
-    let repeat_send = maybe_track_send_control(paths, bench_name, cdp, sid, &info.name).await;
+    let repeat_send =
+        maybe_track_send_control(paths, bench_name, cdp, sid, tab_url, &info.name).await;
 
     Ok(json!({
         "tab": tab,
@@ -1670,8 +1714,9 @@ async fn smart_click(
 }
 
 /// Live multiplayer-style agent cursor + name/origin pill + bench mode badge inside Chromium.
-/// Pure `pointer-events: none` DOM overlay: never blocks clicks or `elementFromPoint`, auto-fades,
-/// and hides itself automatically during `Page.captureScreenshot`.
+/// Pure `pointer-events: none` DOM overlay built exclusively with `createElementNS`/`createElement`
+/// (zero `innerHTML`, so it works even on strict Trusted Types sites like Google/Gmail!),
+/// auto-fades, and hides itself automatically during `Page.captureScreenshot`.
 async fn show_agent_cursor(
     paths: &Paths,
     bench_name: &str,
@@ -1752,7 +1797,25 @@ async fn show_agent_cursor(
                     cur = document.createElement('div');
                     cur.id = cid;
                     cur.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;transition:transform 210ms cubic-bezier(0.22,1,0.36,1),opacity 450ms ease;will-change:transform;';
-                    cur.innerHTML = `<svg width="22" height="22" viewBox="0 0 24 24" style="display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.55));"><path d="M3 2l7.2 19.2 2.8-6.4 6.4-2.8L3 2z" fill="${{p.color}}" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/></svg><div class="__ab_tag__" style="position:absolute;left:18px;top:14px;white-space:nowrap;background:${{p.color}};color:#fff;font:700 11px/14px system-ui,-apple-system,sans-serif;padding:3px 9px;border-radius:999px;box-shadow:0 3px 10px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.28);"></div>`;
+                    const ns = 'http://www.w3.org/2000/svg';
+                    const svg = document.createElementNS(ns, 'svg');
+                    svg.setAttribute('width', '22');
+                    svg.setAttribute('height', '22');
+                    svg.setAttribute('viewBox', '0 0 24 24');
+                    svg.style.cssText = 'display:block;filter:drop-shadow(0 2px 4px rgba(0,0,0,0.55));';
+                    const path = document.createElementNS(ns, 'path');
+                    path.setAttribute('d', 'M3 2l7.2 19.2 2.8-6.4 6.4-2.8L3 2z');
+                    path.setAttribute('fill', p.color);
+                    path.setAttribute('stroke', '#0f172a');
+                    path.setAttribute('stroke-width', '1.8');
+                    path.setAttribute('stroke-linejoin', 'round');
+                    svg.appendChild(path);
+                    const tag = document.createElement('div');
+                    tag.className = '__ab_tag__';
+                    tag.style.cssText = 'position:absolute;left:18px;top:14px;white-space:nowrap;color:#fff;font:700 11px/14px system-ui,-apple-system,sans-serif;padding:3px 9px;border-radius:999px;box-shadow:0 3px 10px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.28);';
+                    tag.style.background = p.color;
+                    cur.appendChild(svg);
+                    cur.appendChild(tag);
                     hud.appendChild(cur);
                 }}
                 const tag = cur.querySelector('.__ab_tag__');
@@ -1839,37 +1902,46 @@ async fn smart_fill(
         .ok_or_else(|| anyhow!("node_unavailable"))?
         .to_string();
 
-    // Glide the live agent cursor to the field being filled!
-    if let Ok(rect_res) = cdp
+    // Fused focus + select-all + bounding rect in 1 CDP round-trip (eliminates DOM.focus + Ctrl+A keys!).
+    let prep = cdp
         .call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": obj_id,
-                "functionDeclaration": "function(){const r=this.getBoundingClientRect(); return {x:r.left+r.width/2, y:r.top+r.height/2};}",
+                "functionDeclaration": r#"function(){
+                    if (!this.isConnected || this.disabled) return { ok: false };
+                    this.focus();
+                    if (typeof this.select === 'function') {
+                        this.select();
+                    } else if (this.isContentEditable) {
+                        const sel = window.getSelection();
+                        const range = document.createRange();
+                        range.selectNodeContents(this);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }
+                    const r = this.getBoundingClientRect();
+                    return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, hadValue: !!(this.isContentEditable ? this.innerText : this.value) };
+                }"#,
                 "returnByValue": true
             }),
             Some(sid),
         )
-        .await
-        && let (Some(cx), Some(cy)) = (
-            rect_res.pointer("/result/value/x").and_then(|v| v.as_f64()),
-            rect_res.pointer("/result/value/y").and_then(|v| v.as_f64()),
-        )
-    {
+        .await?;
+    let pv = prep.pointer("/result/value").cloned().unwrap_or_default();
+    if pv.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let _ = cdp.call("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid)).await;
+        bail!("node_unavailable: campo desconectado ou desabilitado");
+    }
+    if let (Some(cx), Some(cy)) = (
+        pv.get("x").and_then(|v| v.as_f64()),
+        pv.get("y").and_then(|v| v.as_f64()),
+    ) {
         show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "preenchendo", Some((cx, cy)), true).await;
     }
-
-    cdp.call("DOM.focus", json!({ "backendNodeId": backend }), Some(sid))
-        .await?;
-    // Select all + Backspace + insertText (preserves full UTF-8/Portuguese accents!)
-    let sel = json!({ "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2 });
-    let mut down = sel.clone();
-    down["type"] = json!("rawKeyDown");
-    let mut up = sel;
-    up["type"] = json!("keyUp");
-    let _ = cdp.call("Input.dispatchKeyEvent", down, Some(sid)).await;
-    let _ = cdp.call("Input.dispatchKeyEvent", up, Some(sid)).await;
-    send_key(cdp, sid, "Backspace").await?;
+    if pv.get("hadValue").and_then(|v| v.as_bool()) == Some(true) {
+        send_key(cdp, sid, "Backspace").await?;
+    }
     cdp.call("Input.insertText", json!({ "text": text }), Some(sid))
         .await?;
 
@@ -1885,8 +1957,7 @@ async fn smart_fill(
             Some(sid),
         )
         .await?;
-    let _ = cdp
-        .call("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid))
+    cdp.fire_and_forget("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid))
         .await;
     let matches = verify
         .pointer("/result/value")
@@ -1897,6 +1968,224 @@ async fn smart_fill(
         "tab": tab,
         "effect": if matches { "verified" } else { "unconfirmed" },
         "value_matches": matches,
+        "next": "observe",
+    }))
+}
+
+pub(crate) fn validate_secret_origin(page_url: &str, expected_host: &str) -> Result<String> {
+    let parsed = url::Url::parse(page_url).map_err(|_| anyhow!("origin_invalid: URL inválida"))?;
+    let raw_expected = expected_host.trim().to_ascii_lowercase();
+    if raw_expected.is_empty() {
+        bail!("origin_required: informe --origin com o domínio exato (ex.: memed.com.br)");
+    }
+    let expected = if raw_expected.contains("://") {
+        let ep = url::Url::parse(&raw_expected)
+            .map_err(|_| anyhow!("origin_invalid: --origin malformado"))?;
+        let ehost = ep
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+            .ok_or_else(|| anyhow!("origin_invalid: --origin sem host"))?;
+        let elocal = matches!(ehost.as_str(), "127.0.0.1" | "localhost");
+        if !elocal && ep.scheme() != "https" {
+            bail!("origin_insecure: fill-secret exige HTTPS em --origin");
+        }
+        ehost
+    } else {
+        raw_expected
+    };
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .ok_or_else(|| anyhow!("origin_invalid: página sem host"))?;
+    if host != expected {
+        bail!("origin_mismatch: página está em {host}, mas --origin exigiu {expected}");
+    }
+    let local_ok = matches!(expected.as_str(), "127.0.0.1" | "localhost");
+    if !local_ok && parsed.scheme() != "https" {
+        bail!("origin_insecure: fill-secret exige HTTPS (esquema atual: {})", parsed.scheme());
+    }
+    Ok(host)
+}
+
+/// Native zero-leak password fill: reads secret directly from `cofre <profile> pega <item> [field]`
+/// in memory inside Rust, verifies exact HTTPS origin and a single visible `input[type=password]`,
+/// inserts via CDP `Input.insertText`, and returns ONLY boolean length verification (never the secret!).
+async fn smart_fill_secret(
+    paths: &Paths,
+    bench_name: &str,
+    mission_name: &str,
+    cdp: &mut CdpClient,
+    sid: &str,
+    state: &mut MissionState,
+    tab: &str,
+    args: &Value,
+) -> Result<Value> {
+    let vault_item = args
+        .get("vault_item")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("vault_item_required: informe --vault-item com o nome exato do item no cofre"))?;
+    let expected_origin = args
+        .get("origin")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("origin_required: informe --origin com o host exato"))?;
+    let vault_profile = args
+        .get("vault_profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| matches!(*s, "pessoal" | "teiax"))
+        .unwrap_or("pessoal");
+    let field = args
+        .get("field")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. Verify exact page origin BEFORE reading any secret from the vault!
+    let href_eval = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "location.href", "returnByValue": true }),
+            Some(sid),
+        )
+        .await?;
+    let page_url = href_eval
+        .pointer("/result/value")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let verified_host = validate_secret_origin(page_url, expected_origin)?;
+
+    // 2. Locate and focus the password field (either explicit --ref verified as password, or single visible input[type=password]).
+    let (cx, cy, had_value) = if let Some(ref_id) = args.get("ref").and_then(|v| v.as_str()) {
+        let info = state
+            .tabs
+            .get(tab)
+            .and_then(|r| r.refs.get(ref_id))
+            .cloned()
+            .ok_or_else(|| anyhow!("stale_ref: observe de novo antes de fill-secret"))?;
+        let backend = info
+            .backend
+            .ok_or_else(|| anyhow!("not_editable: ref sem nó DOM"))?;
+        let resolved = cdp
+            .call("DOM.resolveNode", json!({ "backendNodeId": backend }), Some(sid))
+            .await?;
+        let obj_id = resolved
+            .pointer("/object/objectId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("node_unavailable"))?
+            .to_string();
+        let prep = cdp
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": r#"function(){
+                        if (!this.isConnected || this.disabled || this.tagName !== 'INPUT' || this.type !== 'password') return { ok: false };
+                        this.focus();
+                        this.select();
+                        const r = this.getBoundingClientRect();
+                        return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, hadValue: !!this.value };
+                    }"#,
+                    "returnByValue": true
+                }),
+                Some(sid),
+            )
+            .await?;
+        let _ = cdp.call("Runtime.releaseObject", json!({ "objectId": obj_id }), Some(sid)).await;
+        let pv = prep.pointer("/result/value").cloned().unwrap_or_default();
+        if pv.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            bail!("not_password_field: o --ref informado não é um input[type=password] visível");
+        }
+        (
+            pv.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            pv.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            pv.get("hadValue").and_then(|v| v.as_bool()).unwrap_or(false),
+        )
+    } else {
+        let prep = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": r#"(() => {
+                        const ins = [...document.querySelectorAll('input[type="password"]')].filter(i => !i.disabled && i.offsetParent !== null);
+                        if (ins.length !== 1) return { ok: false, count: ins.length };
+                        const el = ins[0];
+                        el.focus();
+                        el.select();
+                        const r = el.getBoundingClientRect();
+                        return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, hadValue: !!el.value };
+                    })()"#,
+                    "returnByValue": true
+                }),
+                Some(sid),
+            )
+            .await?;
+        let pv = prep.pointer("/result/value").cloned().unwrap_or_default();
+        if pv.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+            let cnt = pv.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            bail!("password_field_ambiguous: encontrados {cnt} campos input[type=password] visíveis (exigido 1 ou informe --ref)");
+        }
+        (
+            pv.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            pv.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            pv.get("hadValue").and_then(|v| v.as_bool()).unwrap_or(false),
+        )
+    };
+
+    // 3. Read secret strictly in memory via `cofre` CLI (never logged, echoed, or stored).
+    let mut cmd = std::process::Command::new("cofre");
+    cmd.args([vault_profile, "pega", vault_item]);
+    if let Some(f) = field {
+        cmd.arg(f);
+    }
+    let output = cmd
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| anyhow!("cofre_exec_failed: {e}"))?;
+    if !output.status.success() {
+        bail!("cofre_fetch_failed: cofre {vault_profile} pega falhou (exit {})", output.status);
+    }
+    let secret = String::from_utf8(output.stdout)
+        .map_err(|_| anyhow!("cofre_utf8_invalid"))?
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    if secret.is_empty() {
+        bail!("cofre_empty_secret: item sem valor");
+    }
+    let expected_len = secret.chars().count();
+
+    show_agent_cursor(paths, bench_name, cdp, sid, mission_name, "preenchendo senha 🔒", Some((cx, cy)), true).await;
+    if had_value {
+        send_key(cdp, sid, "Backspace").await?;
+    }
+    cdp.call("Input.insertText", json!({ "text": secret }), Some(sid))
+        .await?;
+    drop(secret);
+
+    // 4. Verify length equality only (never return field value!).
+    let len_eval = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.activeElement && document.activeElement.type === 'password' ? [...document.activeElement.value].length : -1",
+                "returnByValue": true
+            }),
+            Some(sid),
+        )
+        .await?;
+    let actual_len = len_eval
+        .pointer("/result/value")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    let length_matches = actual_len == Some(expected_len);
+
+    Ok(json!({
+        "tab": tab,
+        "origin": verified_host,
+        "vault_item": vault_item,
+        "effect": if length_matches { "verified" } else { "unconfirmed" },
+        "length_matches": length_matches,
         "next": "observe",
     }))
 }
@@ -2087,6 +2376,7 @@ async fn maybe_track_send_control(
     bench_name: &str,
     cdp: &mut CdpClient,
     sid: &str,
+    tab_url: Option<&str>,
     label: &str,
 ) -> bool {
     let lower = label.to_lowercase();
@@ -2096,16 +2386,29 @@ async fn maybe_track_send_control(
     if !looks_like_send {
         return false;
     }
-    record_send_marker(paths, bench_name, cdp, sid).await
+    record_send_marker(paths, bench_name, cdp, sid, tab_url).await
 }
 
-async fn record_send_marker(paths: &Paths, bench_name: &str, cdp: &mut CdpClient, sid: &str) -> bool {
-    let url_str = cdp
-        .call("Runtime.evaluate", json!({ "expression": "location.href", "returnByValue": true }), Some(sid))
-        .await
-        .ok()
-        .and_then(|v| v.pointer("/result/value").and_then(|s| s.as_str()).map(str::to_string))
-        .unwrap_or_default();
+async fn record_send_marker(
+    paths: &Paths,
+    bench_name: &str,
+    cdp: &mut CdpClient,
+    sid: &str,
+    tab_url: Option<&str>,
+) -> bool {
+    let url_str = match tab_url.filter(|u| !u.is_empty() && *u != "about:blank") {
+        Some(u) => u.to_string(),
+        None => cdp
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": "location.href", "returnByValue": true }),
+                Some(sid),
+            )
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/result/value").and_then(|s| s.as_str()).map(str::to_string))
+            .unwrap_or_default(),
+    };
     let Some(hash) = page_hash(&url_str) else {
         return false;
     };
@@ -2221,7 +2524,7 @@ fn audit_event(
 pub fn web_tool_schema() -> Value {
     json!({
         "name": "bench_web",
-        "description": "Browser by mission inside an agent bench (v2 Rust). Supports auto-wait, smart SPA click, OOPIF iframes, Set-of-Marks (screenshot with marks:true -> click with mark), batch steps, and resilient checkpoints across browser restarts.",
+        "description": "Browser by mission inside an agent bench (v2 Rust). Supports auto-wait, smart SPA click, zero-leak fill-secret from cofre, OOPIF iframes, Set-of-Marks (screenshot with marks:true -> click with mark), batch steps, and resilient checkpoints across browser restarts.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2229,7 +2532,7 @@ pub fn web_tool_schema() -> Value {
                 "mission": { "type": "string" },
                 "action": {
                     "type": "string",
-                    "enum": ["open", "tabs", "popups", "adopt", "frames", "observe", "read", "click", "fill", "upload", "key", "scroll", "navigate", "screenshot", "wait", "batch", "close", "hygiene", "finish", "whatsapp-state"]
+                    "enum": ["open", "tabs", "popups", "adopt", "frames", "observe", "read", "click", "fill", "fill-secret", "upload", "key", "scroll", "navigate", "screenshot", "wait", "batch", "close", "hygiene", "finish", "whatsapp-state"]
                 },
                 "tab": { "type": "string" },
                 "url": { "type": "string" },
@@ -2255,7 +2558,11 @@ pub fn web_tool_schema() -> Value {
                 "x": { "type": "number" },
                 "y": { "type": "number" },
                 "dx": { "type": "number" },
-                "dy": { "type": "number" }
+                "dy": { "type": "number" },
+                "vault_item": { "type": "string", "description": "Exact item name in cofre for action=fill-secret." },
+                "vault_profile": { "type": "string", "enum": ["pessoal", "teiax"], "description": "Cofre profile (default: pessoal)." },
+                "origin": { "type": "string", "description": "Exact required HTTPS host for action=fill-secret (e.g. memed.com.br)." },
+                "field": { "type": "string", "description": "Optional vault field name for action=fill-secret." }
             },
             "required": ["bench", "mission", "action"]
         }

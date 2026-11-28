@@ -50,8 +50,11 @@ impl ProfileCatalog {
             }
         });
 
-        // Also discover any legacy `.keep` directories on disk so existing profiles are never lost.
-        if let Ok(entries) = fs::read_dir(&paths.sessions_dir) {
+        // Discover legacy `.keep` directories on disk only on first boot (when profiles.json does not exist yet),
+        // avoiding O(N) directory scans on every hot CLI/RPC call.
+        if !paths.profiles_json().exists()
+            && let Ok(entries) = fs::read_dir(&paths.sessions_dir)
+        {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_dir() {
@@ -87,6 +90,7 @@ impl ProfileCatalog {
                     );
                 }
             }
+            let _ = catalog.save(paths);
         }
         catalog
     }

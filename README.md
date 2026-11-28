@@ -21,8 +21,8 @@
 ### Highlights
 
 - **Dedicated Multi-Monitor Station (`yakumy.station` + Hyprland Lua IPC)**: runs natively on a dedicated Station (e.g. Station 8 or 9 across 3 monitors). `cofre` automatically binds to the center ultrawide monitor while other benches balance across lateral monitors. Uses Hyprland Lua `hl.window_rule` (`workspace N silent`, `no_initial_focus = true`) before spawning `vncviewer`, so viewers **never flash on your active workspace**.
-- **Live Multiplayer Agent Cursor + Coop Mode**: `agent-bench-web` renders a non-intrusive (`pointer-events: none`) colored cursor arrow + agent origin/mission pill + click ripple + mode badge directly in Chromium, auto-hiding during screenshots and bringing the active agent window to front in `agente` mode. Focusing a viewer automatically enables `coop` (your physical mouse works alongside the agent); `Super+Alt+A` toggles `coop` ↔ `humano` (paused).
-- **Turbocharged `agent-bench-web`**: auto-wait, SPA smart-click (promotes `StaticText` nodes to clickable parents + 5-point hit-test), `batch` multi-step execution on one warm CDP connection, Set-of-Marks (`screenshot --marks` + `click --mark N`), OOPIF iframe discovery (`frames`), resilient 24h `keep-tab` checkpoints across Chromium restarts (`browser_restarted: true`), and `sent_here`/`repeat_send` anti-resubmit protection.
+- **Live Multiplayer Agent Cursor + Coop Mode**: `agent-bench-web` renders a non-intrusive (`pointer-events: none`, Trusted-Types-safe `createElementNS` — zero `innerHTML`) colored cursor arrow + agent origin/mission pill + click ripple + mode badge directly in Chromium, auto-hiding during screenshots and bringing the active agent window to front in `agente` mode. Focusing a viewer automatically enables `coop` (your physical mouse works alongside the agent); `Super+Alt+A` toggles `coop` ↔ `humano` (paused).
+- **Turbocharged `agent-bench-web`**: auto-wait, fused single-round-trip SPA smart-click & smart-fill (promotes `StaticText` nodes to clickable parents + 5-point hit-test), `batch` multi-step execution reusing one attached CDP target session, zero-leak `fill-secret` (reads passwords directly from `cofre` in memory after verifying exact HTTPS origin and `input[type=password]`, never logging or echoing the secret), Set-of-Marks (`screenshot --marks` + `click --mark N`), OOPIF iframe discovery (`frames`), resilient 24h `keep-tab` checkpoints across Chromium restarts (`browser_restarted: true`), and `sent_here`/`repeat_send` anti-resubmit protection.
 - **Reusable Named Profiles (`profiles`, `profile-save`, `profile-rm`)**: keep `cofre` as the shared vault, save reusable dedicated profiles on demand (e.g. `cofre-dr-gustavo`, `cofre-yt-x`), and auto-clean disposable `.efemero` profiles on `stop`.
 - **Multiplexed MCP + CUA + Seccomp + Heavy GPU Queue**: `agent-bench-mcp` integrates `cua-driver` with PID/cgroup v2 `NativeGuard` and a pure-Rust Linux x86_64 BPF seccomp filter blocking `ioctl(..., UI_DEV_CREATE)` (`EPERM`); `agent-bench fila` manages heavy 3D/video jobs with `CPUQuota`, VRAM checks, and `/run/user/UID/humano-jogando` game protection.
 
@@ -70,6 +70,7 @@ agent-bench-web open --bench cofre --mission m1 --url https://example.com
 agent-bench-web observe --bench cofre --mission m1
 agent-bench-web screenshot --bench cofre --mission m1 --marks
 agent-bench-web click --bench cofre --mission m1 --mark 3
+agent-bench-web fill-secret --bench cofre --mission m1 --vault-item "My App · prod" --origin app.example.com
 agent-bench-web batch --bench cofre --mission m1 --steps-json '[...]'
 agent-bench-web finish --bench cofre --mission m1
 
