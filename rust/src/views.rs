@@ -229,6 +229,9 @@ impl Supervisor {
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("bancada sem viewer_socket"))?;
             let target_ws = self.entries[&name].workspace;
+            // Register silent workspace + no_initial_focus rule BEFORE spawning so the viewer is
+            // born inside the agent Station and never flashes on the human's active workspace!
+            let _ = hypr::register_viewer_rule(&name, &Self::viewer_title(&name), target_ws);
             let remote_resize = if self.cfg.remote_resize { "1" } else { "0" };
             let log_path = self.paths.bench_runtime(&name).join("viewer.log");
             let logfile = OpenOptions::new().create(true).append(true).open(&log_path)?;

@@ -162,26 +162,70 @@ pub fn dispatch(dispatcher_cmd: &str) -> Result<String> {
     Ok(reply)
 }
 
-#[allow(dead_code)]
+fn lua_quote(s: &str) -> String {
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
+    format!("\"{escaped}\"")
+}
+
 pub fn eval_lua(code: &str) -> Result<String> {
     let reply = request(&format!("eval {code}"))?;
-    if reply.trim() != "ok" {
-        return Err(anyhow!("Hyprland eval recusou: {}", reply.trim()));
+    let trimmed = reply.trim();
+    if trimmed != "ok" && !trimmed.is_empty() {
+        return Err(anyhow!("Hyprland eval recusou: {trimmed}"));
     }
     Ok(reply)
 }
 
+/// Register a dynamic Hyprland rule BEFORE spawning `vncviewer` so the viewer window is
+/// born silently inside the dedicated agent Station workspace and NEVER flashes on the user's workspace!
+pub fn register_viewer_rule(_bench_name: &str, _title: &str, workspace_id: i32) -> Result<()> {
+    let ws_spec = lua_quote(&format!("{workspace_id} silent"));
+    let lua = format!(
+        "hl.window_rule({{ name = \"agent-bench-viewer-spawn\", enabled = true, match = {{ class = \"^Vncviewer$\" }}, workspace = {ws_spec}, no_initial_focus = true }})"
+    );
+    if eval_lua(&lua).is_ok() {
+        return Ok(());
+    }
+    // Fallback for classic (non-Lua) Hyprland
+    let _ = request(&format!(
+        "keyword windowrulev2 workspace {workspace_id} silent,class:^(Vncviewer)$"
+    ));
+    let _ = request("keyword windowrulev2 noinitialfocus,class:^(Vncviewer)$");
+    Ok(())
+}
+
 pub fn move_window_silent(address: &str, workspace_id: i32) -> Result<()> {
+    let addr = lua_quote(&format!("address:{address}"));
+    let lua = format!(
+        "hl.dispatch(hl.dsp.window.move({{ window = {addr}, workspace = {workspace_id}, follow = false }}))"
+    );
+    if eval_lua(&lua).is_ok() {
+        return Ok(());
+    }
     dispatch(&format!("movetoworkspacesilent {workspace_id},address:{address}"))?;
     Ok(())
 }
 
 pub fn focus_window(address: &str) -> Result<()> {
+    let addr = lua_quote(&format!("address:{address}"));
+    let lua = format!("hl.dispatch(hl.dsp.focus({{ window = {addr} }}))");
+    if eval_lua(&lua).is_ok() {
+        return Ok(());
+    }
     dispatch(&format!("focuswindow address:{address}"))?;
     Ok(())
 }
 
 pub fn focus_workspace(workspace_id: i32) -> Result<()> {
+    let ws = lua_quote(&workspace_id.to_string());
+    let lua = format!("hl.dispatch(hl.dsp.focus({{ workspace = {ws} }}))");
+    if eval_lua(&lua).is_ok() {
+        return Ok(());
+    }
     dispatch(&format!("workspace {workspace_id}"))?;
     Ok(())
 }
@@ -199,9 +243,9 @@ pub fn switch_station(station_num: u32, workspaces: &[i32]) -> Result<()> {
     {
         return Ok(());
     }
-    // Fallback: batch switch every workspace of the station silently, then focus the vault workspace.
+    // Fallback: switch every workspace of the station cleanly via Lua or classic dispatch.
     for &ws in workspaces {
-        let _ = dispatch(&format!("workspace {ws}"));
+        let _ = focus_workspace(ws);
     }
     Ok(())
 }
