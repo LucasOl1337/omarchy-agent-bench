@@ -1132,9 +1132,10 @@ pub fn ensure_standby_page(paths: &Paths, name: &str) -> Result<String> {
         .replace('>', "&gt;");
     let html = format!(
         r#"<!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" translate="no">
 <head>
 <meta charset="utf-8">
+<meta name="google" content="notranslate">
 <title>Bancada · {escaped_name}</title>
 <style>
   :root {{ color-scheme: dark; }}
