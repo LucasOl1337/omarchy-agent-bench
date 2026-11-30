@@ -714,12 +714,15 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
     let sup = Arc::new(Mutex::new(Supervisor::new(paths.clone(), cfg.clone())));
-    {
-        let mut s = sup.lock().unwrap();
+    // Notify systemd IMMEDIATELY after views.sock is bound so restart never times out
+    // even when many benches need viewers re-attached in scan_benches()!
+    notify_systemd_ready();
+    let sup_init = Arc::clone(&sup);
+    tokio::task::spawn_blocking(move || {
+        let mut s = sup_init.lock().unwrap();
         s.scan_benches();
         s.publish_bar();
-    }
-    notify_systemd_ready();
+    });
 
     // Event-driven Hyprland listener task (auto-reconnects if Hyprland restarts).
     let sup_hypr = Arc::clone(&sup);
