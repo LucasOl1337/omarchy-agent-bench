@@ -269,3 +269,19 @@ fn fill_secret_validates_exact_origin_and_blocks_http_or_spoof() {
     assert!(validate_secret_origin("https://memed.com.br.evil.com/login", "memed.com.br").is_err());
     assert!(validate_secret_origin("https://evil.com/memed.com.br", "memed.com.br").is_err());
 }
+
+#[test]
+fn standby_page_generates_dark_file_url_and_idle_url_classifier() {
+    let (root, paths) = temp_paths("standby");
+    let url = crate::bench::ensure_standby_page(&paths, "cofre").unwrap();
+    assert!(url.starts_with("file://") && url.ends_with("/standby.html"));
+    let html = fs::read_to_string(paths.bench_state("cofre").join("standby.html")).unwrap();
+    assert!(html.contains("Bancada · cofre"));
+    assert!(html.contains("#0d1522"));
+
+    assert!(crate::bench::is_idle_url(&url));
+    assert!(crate::bench::is_idle_url("about:blank"));
+    assert!(crate::bench::is_idle_url("chrome://newtab/"));
+    assert!(!crate::bench::is_idle_url("https://help.lojasync.napassarela.com/"));
+    let _ = fs::remove_dir_all(root);
+}

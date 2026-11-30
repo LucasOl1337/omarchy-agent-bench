@@ -1110,6 +1110,97 @@ fn publish_endpoint(state: &Path, port: u16) -> Result<bool> {
     Ok(true)
 }
 
+/// Returns true when a Chromium tab URL is an idle/blank placeholder that can be reused by a new mission.
+pub fn is_idle_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty()
+        || trimmed == "about:blank"
+        || trimmed == "chrome://newtab/"
+        || trimmed == "chrome://newtab"
+        || (trimmed.starts_with("file://") && trimmed.ends_with("/standby.html"))
+}
+
+/// Generate a calm dark standby HTML page for a bench (matching Openbox `#101b29` / Omarchy dark theme)
+/// so idle benches never blind the user with a bright white `about:blank` window.
+pub fn ensure_standby_page(paths: &Paths, name: &str) -> Result<String> {
+    let st = paths.bench_state(name);
+    ensure_private_dir(&st)?;
+    let path = st.join("standby.html");
+    let escaped_name = name
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = format!(
+        r#"<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Bancada · {escaped_name}</title>
+<style>
+  :root {{ color-scheme: dark; }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    width: 100%; height: 100%;
+    background: radial-gradient(circle at 50% 35%, #162338 0%, #0d1522 70%);
+    color: #e2e8f0;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+    user-select: none; overflow: hidden;
+  }}
+  .card {{
+    text-align: center;
+    padding: 36px 44px;
+    border-radius: 20px;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.42);
+    max-width: 520px;
+  }}
+  .pill {{
+    display: inline-flex; align-items: center; gap: 10px;
+    padding: 6px 14px; border-radius: 999px;
+    background: rgba(14, 165, 233, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    color: #7dd3fc; font-size: 13px; font-weight: 600;
+    letter-spacing: 0.02em; margin-bottom: 18px;
+  }}
+  .dot {{
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #38bdf8; box-shadow: 0 0 10px #38bdf8;
+  }}
+  h1 {{ font-size: 26px; font-weight: 700; color: #f8fafc; margin-bottom: 8px; }}
+  p {{ font-size: 14px; color: #94a3b8; line-height: 1.5; margin-bottom: 22px; }}
+  .hints {{ display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }}
+  .hint {{
+    font-size: 12px; color: #cbd5e1;
+    background: rgba(30, 41, 59, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    padding: 5px 10px; border-radius: 8px;
+  }}
+  .hint b {{ color: #f8fafc; font-weight: 600; }}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="pill"><span class="dot"></span>agent-bench v2</div>
+    <h1>{escaped_name}</h1>
+    <p>Bancada pronta e isolada · aguardando missão de agente.</p>
+    <div class="hints">
+      <span class="hint"><b>Focar</b> · Coop (mouse livre)</span>
+      <span class="hint"><b>Super+Alt+A</b> · Pausar/Retomar</span>
+      <span class="hint"><b>Super+Alt+P</b> · Espiar cofre</span>
+    </div>
+  </main>
+</body>
+</html>
+"#
+    );
+    atomic_write_private(&path, html.as_bytes())?;
+    let file_url = url::Url::from_file_path(&path)
+        .map_err(|_| anyhow!("falha ao montar URL file:// para standby.html"))?;
+    Ok(file_url.to_string())
+}
+
 fn extension_args(paths: &Paths, state: &Path) -> Vec<String> {
     let per_bench = state.join("extensoes");
     let text = fs::read_to_string(&per_bench)
@@ -1174,11 +1265,13 @@ pub fn open_browser(
             argv.push(format!("--force-device-scale-factor={scale}"));
         }
         argv.extend(extension_args(paths, &st));
+        let standby_url =
+            ensure_standby_page(paths, name).unwrap_or_else(|_| "about:blank".into());
         argv.extend([
             "--password-store=basic".into(),
             "--profile-directory=Default".into(),
             format!("--user-data-dir={}", profile.to_string_lossy()),
-            "about:blank".into(),
+            standby_url,
         ]);
 
         let render = detect_integrated_gpu();

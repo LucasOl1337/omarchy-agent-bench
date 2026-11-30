@@ -628,7 +628,11 @@ async fn execute_single(
                     .collect();
                 let blank = live_pages
                     .values()
-                    .filter(|v| v.get("url").and_then(|u| u.as_str()) == Some("about:blank"))
+                    .filter(|v| {
+                        v.get("url")
+                            .and_then(|u| u.as_str())
+                            .is_some_and(bench::is_idle_url)
+                    })
                     .count();
                 return Ok(json!({
                     "pages": live_pages.len(),
@@ -658,6 +662,7 @@ async fn execute_single(
                     bail!("checkpoint_required: retained tabs require reason and next_step");
                 }
                 let mut closed = Vec::new();
+                let mut remaining_live = live_pages.len();
                 let existing: Vec<String> = state.tabs.keys().cloned().collect();
                 for tab in existing {
                     if keep.contains(&tab) {
@@ -671,12 +676,38 @@ async fn execute_single(
                         continue;
                     }
                     if live_pages.contains_key(&tab) {
-                        let _ = cdp
-                            .call("Target.closeTarget", json!({ "targetId": tab }), None)
-                            .await;
+                        if remaining_live <= 1 {
+                            // Keep Chromium alive & warm on dark standby page instead of killing browser or showing white about:blank!
+                            return_tab_to_standby(paths, bench_name, cdp, &tab).await;
+                        } else {
+                            let _ = cdp
+                                .call("Target.closeTarget", json!({ "targetId": tab }), None)
+                                .await;
+                            remaining_live = remaining_live.saturating_sub(1);
+                        }
                     }
                     state.tabs.remove(&tab);
                     closed.push(tab);
+                }
+                // Also tidy up any leftover unowned raw `about:blank` tabs so benches never sit on bright white screens.
+                let other_owned = other_mission_tabs(paths, bench_name, mission_name);
+                let mut converted_one_standby = false;
+                for (tid, info) in &live_pages {
+                    if closed.contains(tid) || keep.contains(tid) || other_owned.contains(tid) {
+                        continue;
+                    }
+                    let u = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    if u == "about:blank" {
+                        if !converted_one_standby && remaining_live <= 1 {
+                            return_tab_to_standby(paths, bench_name, cdp, tid).await;
+                            converted_one_standby = true;
+                        } else if remaining_live > 1 {
+                            let _ = cdp
+                                .call("Target.closeTarget", json!({ "targetId": tid }), None)
+                                .await;
+                            remaining_live = remaining_live.saturating_sub(1);
+                        }
+                    }
                 }
                 let mut kept_vec: Vec<String> = keep.into_iter().collect();
                 kept_vec.sort();
@@ -711,29 +742,63 @@ async fn execute_single(
                 if own_live.len() >= MAX_MISSION_TABS {
                     bail!("mission_tab_quota: two owned tabs already live; navigate an existing tab or close one");
                 }
-                if live_pages.len() >= MAX_AGENT_TABS {
+                let other_owned = other_mission_tabs(paths, bench_name, mission_name);
+                let unowned_idle: Vec<String> = live_pages
+                    .iter()
+                    .filter(|(tid, info)| {
+                        !state.tabs.contains_key(*tid)
+                            && !other_owned.contains(*tid)
+                            && info
+                                .get("url")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(bench::is_idle_url)
+                    })
+                    .map(|(tid, _)| tid.clone())
+                    .collect();
+
+                if unowned_idle.is_empty() && live_pages.len() >= MAX_AGENT_TABS {
                     bail!(
                         "tab_quota: {} pages already live in this browser (limit {})",
                         live_pages.len(),
                         MAX_AGENT_TABS
                     );
                 }
-                // Pass target URL directly to Target.createTarget so Chromium starts fetching immediately
-                // in parallel with attach instead of double-navigating via about:blank!
-                let created = cdp
-                    .call(
-                        "Target.createTarget",
-                        json!({ "url": url, "newWindow": true }),
-                        None,
-                    )
-                    .await?;
-                let tab = created
-                    .get("targetId")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow!("cdp_error: Target.createTarget sem targetId"))?
-                    .to_string();
-                state.tabs.insert(tab.clone(), TabRecord::default());
-                let sid = cdp.attach(&tab).await?;
+
+                // Reuse an unowned standby/about:blank window instead of spawning a duplicate window
+                // and leaving an orphan blank window behind!
+                let (tab, sid) = if let Some(idle_tid) = unowned_idle.first().cloned() {
+                    for extra in unowned_idle.iter().skip(1) {
+                        let _ = cdp
+                            .call("Target.closeTarget", json!({ "targetId": extra }), None)
+                            .await;
+                    }
+                    state.tabs.insert(idle_tid.clone(), TabRecord::default());
+                    let sid = cdp.attach(&idle_tid).await?;
+                    let nav = cdp
+                        .call("Page.navigate", json!({ "url": url }), Some(&sid))
+                        .await?;
+                    if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
+                        bail!("navigation_failed: {err}");
+                    }
+                    (idle_tid, sid)
+                } else {
+                    // Another mission already owns the existing window(s); open a dedicated window directly at `url`.
+                    let created = cdp
+                        .call(
+                            "Target.createTarget",
+                            json!({ "url": url, "newWindow": true }),
+                            None,
+                        )
+                        .await?;
+                    let tab = created
+                        .get("targetId")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow!("cdp_error: Target.createTarget sem targetId"))?
+                        .to_string();
+                    state.tabs.insert(tab.clone(), TabRecord::default());
+                    let sid = cdp.attach(&tab).await?;
+                    (tab, sid)
+                };
                 wait_page_ready(cdp, &sid, Duration::from_millis(1200), Some(&url)).await;
                 show_agent_cursor(paths, bench_name, cdp, &sid, mission_name, "abriu página", None, false).await;
                 if let Some(c) = batch_cache {
@@ -750,9 +815,13 @@ async fn execute_single(
         let tab = resolve_mission_tab(state, &live_pages, requested_tab)?;
 
         if action == "close" {
-            let _ = cdp
-                .call("Target.closeTarget", json!({ "targetId": tab }), None)
-                .await;
+            if live_pages.len() <= 1 {
+                return_tab_to_standby(paths, bench_name, cdp, &tab).await;
+            } else {
+                let _ = cdp
+                    .call("Target.closeTarget", json!({ "targetId": tab }), None)
+                    .await;
+            }
             state.tabs.remove(&tab);
             return Ok(json!({ "tab": tab, "closed": true }));
         }
@@ -950,6 +1019,47 @@ async fn execute_single(
     }
 }
 
+fn other_mission_tabs(paths: &Paths, bench_name: &str, current_mission: &str) -> HashSet<String> {
+    let mut owned = HashSet::new();
+    let dir = paths.bench_state(bench_name).join("web-missions");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return owned;
+    };
+    let current_file = format!("{current_mission}.json");
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if p.file_name().and_then(|n| n.to_str()) == Some(current_file.as_str()) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&p)
+            && let Ok(st) = serde_json::from_str::<MissionState>(&text)
+        {
+            for tid in st.tabs.keys() {
+                owned.insert(tid.clone());
+            }
+        }
+    }
+    owned
+}
+
+async fn return_tab_to_standby(
+    paths: &Paths,
+    bench_name: &str,
+    cdp: &mut CdpClient,
+    tab: &str,
+) {
+    let standby_url = bench::ensure_standby_page(paths, bench_name)
+        .unwrap_or_else(|_| "about:blank".into());
+    if let Ok(sid) = cdp.attach(tab).await {
+        let _ = cdp
+            .call("Page.navigate", json!({ "url": standby_url }), Some(&sid))
+            .await;
+    }
+}
+
 async fn wait_page_ready(
     cdp: &mut CdpClient,
     sid: &str,
@@ -957,9 +1067,9 @@ async fn wait_page_ready(
     expected_url: Option<&str>,
 ) {
     let deadline = tokio::time::Instant::now() + max_wait;
-    let wait_non_blank = expected_url.is_some_and(|u| u != "about:blank");
-    let expr = if wait_non_blank {
-        "(document.readyState === 'interactive' || document.readyState === 'complete') && location.href !== 'about:blank'"
+    let wait_non_idle = expected_url.is_some_and(|u| !bench::is_idle_url(u));
+    let expr = if wait_non_idle {
+        "(document.readyState === 'interactive' || document.readyState === 'complete') && location.href !== 'about:blank' && !location.href.endsWith('/standby.html')"
     } else {
         "document.readyState === 'interactive' || document.readyState === 'complete'"
     };
