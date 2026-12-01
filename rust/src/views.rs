@@ -41,15 +41,34 @@ struct Supervisor {
     paths: Paths,
     cfg: BenchConfig,
     layout: WorkspaceLayout,
+    monitor_areas: BTreeMap<i32, u64>,
     entries: BTreeMap<String, ViewEntry>,
     processes: HashMap<String, Child>,
     retry_at: HashMap<String, Instant>,
     departed_since: HashMap<String, Instant>,
+    applied_geometry: HashMap<String, (u32, u32)>,
     last_bar_json: String,
     last_gc: Instant,
 }
 
 impl Supervisor {
+    fn compute_monitor_areas(
+        layout: &WorkspaceLayout,
+        live_mons: &[(String, u32, u32, String)],
+    ) -> BTreeMap<i32, u64> {
+        let by_name: HashMap<&str, u64> = live_mons
+            .iter()
+            .map(|(n, w, h, _)| (n.as_str(), (*w as u64) * (*h as u64)))
+            .collect();
+        let mut areas = BTreeMap::new();
+        for (&ws, mon_name) in &layout.workspace_monitors {
+            if let Some(&area) = by_name.get(mon_name.as_str()) {
+                areas.insert(ws, area);
+            }
+        }
+        areas
+    }
+
     fn new(paths: Paths, cfg: BenchConfig) -> Self {
         let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
             .unwrap_or_default()
@@ -57,6 +76,7 @@ impl Supervisor {
             .map(|m| (m.name, m.width, m.height, m.description))
             .collect();
         let layout = resolve_layout(&paths, &cfg, &live_mons);
+        let monitor_areas = Self::compute_monitor_areas(&layout, &live_mons);
         let mut entries = BTreeMap::new();
         if let Ok(text) = fs::read_to_string(paths.views_json())
             && let Ok(old) = serde_json::from_str::<BTreeMap<String, ViewEntry>>(&text)
@@ -71,10 +91,12 @@ impl Supervisor {
             paths,
             cfg,
             layout,
+            monitor_areas,
             entries,
             processes: HashMap::new(),
             retry_at: HashMap::new(),
             departed_since: HashMap::new(),
+            applied_geometry: HashMap::new(),
             last_bar_json: String::new(),
             last_gc: Instant::now(),
         }
@@ -87,11 +109,13 @@ impl Supervisor {
             .map(|m| (m.name, m.width, m.height, m.description))
             .collect();
         self.layout = resolve_layout(&self.paths, &self.cfg, &live_mons);
+        self.monitor_areas = Self::compute_monitor_areas(&self.layout, &live_mons);
     }
 
     /// Pick best workspace slot for a bench:
     /// - In Station mode (3 monitors): `cofre` goes to the ultrawide center monitor (`vault_workspace`);
-    ///   other benches balance across the lateral monitors first, then least-loaded monitor.
+    ///   other benches balance across the lateral monitors first (preferring larger monitor area on ties),
+    ///   then least-loaded monitor overall.
     /// - In Classic mode: first free unused workspace in the configured range.
     fn pick_slot(&self, name: &str) -> (i32, Option<String>) {
         if name == VAULT {
@@ -116,10 +140,14 @@ impl Supervisor {
 
         if self.layout.mode == LayoutMode::Station {
             // Keep vault_workspace clean for `cofre` while lateral monitors have room (< 3 benches each).
+            // On ties, prefer the wider/higher-area lateral monitor (e.g. 2560x1440 DP-1 before 1920x1080 HDMI-A-1).
             let lateral_best = counts
                 .iter()
                 .filter(|&(&ws, _)| ws != self.layout.vault_workspace)
-                .min_by_key(|&(&ws, &cnt)| (cnt, ws))
+                .min_by_key(|&(&ws, &cnt)| {
+                    let area = self.monitor_areas.get(&ws).copied().unwrap_or(0);
+                    (cnt, std::cmp::Reverse(area), ws)
+                })
                 .map(|(&ws, &cnt)| (ws, cnt));
             if let Some((ws, cnt)) = lateral_best
                 && cnt < 3
@@ -130,7 +158,10 @@ impl Supervisor {
 
         let chosen = counts
             .into_iter()
-            .min_by_key(|&(ws, cnt)| (cnt, ws))
+            .min_by_key(|&(ws, cnt)| {
+                let area = self.monitor_areas.get(&ws).copied().unwrap_or(0);
+                (cnt, std::cmp::Reverse(area), ws)
+            })
             .map(|(ws, _)| ws)
             .unwrap_or(self.layout.vault_workspace);
         (chosen, self.layout.workspace_monitors.get(&chosen).cloned())
@@ -287,9 +318,62 @@ impl Supervisor {
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
+            self.fit_viewers_geometry();
         }
 
         self.entry_reply(&name)
+    }
+
+    /// Fit each live bench's Xvnc viewport to the actual Hyprland window size of its Vncviewer
+    /// (clamped to safe bounds so wide monitors have zero gray borders and split screens stay usable).
+    /// When a bench resizes, triggers background window re-tiling so Chromium windows immediately fill
+    /// the updated canvas.
+    fn fit_viewers_geometry(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let Ok(all_clients) = hypr::clients() else {
+            return;
+        };
+        let mut to_resize: Vec<(String, u32, u32)> = Vec::new();
+        for (name, entry) in &self.entries {
+            let Some(pid) = entry.viewer_pid else {
+                continue;
+            };
+            let expected_title = Self::viewer_title(name);
+            let Some(win) = all_clients.iter().find(|c| {
+                c.pid == pid as i32 && c.class == "Vncviewer" && c.title == expected_title
+            }) else {
+                continue;
+            };
+            if win.size[0] <= 0 || win.size[1] <= 0 {
+                continue;
+            }
+            let (tw, th) = crate::config::clamp_viewport(win.size[0], win.size[1]);
+            let prev = self
+                .applied_geometry
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| bench::current_geometry(&self.paths, name));
+            if !self.applied_geometry.contains_key(name)
+                || tw.abs_diff(prev.0) >= 8
+                || th.abs_diff(prev.1) >= 8
+            {
+                to_resize.push((name.clone(), tw, th));
+            }
+        }
+        for (name, tw, th) in to_resize {
+            match bench::resize_bench(&self.paths, &name, tw as i32, th as i32) {
+                Ok(res) => {
+                    self.applied_geometry.insert(name.clone(), (tw, th));
+                    let changed = res.get("changed").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if changed {
+                        spawn_background_tile(&self.paths, &name);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     fn dock(&mut self, name: &str) -> Result<Value> {
@@ -500,8 +584,10 @@ impl Supervisor {
             }
             self.entries.remove(&name);
             self.departed_since.remove(&name);
+            self.applied_geometry.remove(&name);
             self.save_registry();
         }
+        self.fit_viewers_geometry();
     }
 
     /// Publish rich, privacy-safe `bar.json` for the Omarchy/Station QML widget (`lol.benches`).
@@ -681,6 +767,10 @@ impl Supervisor {
                 self.publish_bar();
                 Ok(json!({ "ok": true }))
             }
+            "fit" => {
+                self.fit_viewers_geometry();
+                Ok(json!({ "ok": true }))
+            }
             "refresh" => {
                 self.refresh_layout();
                 self.scan_benches();
@@ -737,10 +827,12 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                             }
                             HyprEvent::Workspace { .. }
                             | HyprEvent::FocusedMon { .. }
+                            | HyprEvent::OpenWindow { .. }
                             | HyprEvent::CloseWindow { .. }
                             | HyprEvent::MoveWindowV2 { .. } => {
                                 let mut s = sup_hypr.lock().unwrap();
                                 s.check_departed();
+                                s.fit_viewers_geometry();
                                 s.publish_bar();
                             }
                             _ => {}
@@ -820,6 +912,17 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
 
     let _ = fs::remove_file(&sock_path);
     Ok(())
+}
+
+/// Trigger background window re-tiling after a bench's Xvnc geometry changes.
+fn spawn_background_tile(paths: &Paths, name: &str) {
+    let p = paths.clone();
+    let n = name.to_string();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = crate::web::tile_bench(&p, &n, true).await;
+        });
+    }
 }
 
 /// Notify systemd (`Type=notify`) that `views.sock` is bound and ready to accept RPCs.

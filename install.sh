@@ -143,8 +143,9 @@ fi
 
 if [[ "$enable_services" -eq 1 ]]; then
   systemctl --user daemon-reload
-  systemctl --user enable --now agent-bench-views.service
-  echo "Enabled agent-bench-views.service (Rust v2 event-driven supervisor)."
+  systemctl --user enable agent-bench-views.service
+  systemctl --user restart agent-bench-views.service
+  echo "Enabled and restarted agent-bench-views.service (Rust v2 event-driven supervisor)."
 fi
 
 echo "Installed agent-bench v2 to $bindir/agent-bench"

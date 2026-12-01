@@ -563,6 +563,32 @@ async fn process_serve_req(
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }
+        "resize" => {
+            let _guard = action_lock.lock().await;
+            let req_w = req.get("width").and_then(|v| v.as_i64()).unwrap_or(1600) as i32;
+            let req_h = req.get("height").and_then(|v| v.as_i64()).unwrap_or(1000) as i32;
+            let (tw, th) = crate::config::clamp_viewport(req_w, req_h);
+            let target_geom = format!("{tw}x{th}");
+            {
+                let st = shared.lock().unwrap();
+                if st.geometry == target_geom {
+                    return json!({ "ok": true, "geometry": target_geom, "changed": false });
+                }
+            }
+            let disp = shared.lock().unwrap().display.clone();
+            let auth = paths.bench_runtime(&bench_name).join("Xauthority");
+            let res = tokio::task::spawn_blocking(move || apply_xvnc_randr_resize(&disp, &auth, tw, th))
+                .await;
+            match res {
+                Ok(Ok(())) => {
+                    shared.lock().unwrap().geometry = target_geom.clone();
+                    update_session_geometry(&paths, &bench_name, &target_geom);
+                    json!({ "ok": true, "geometry": target_geom, "changed": true })
+                }
+                Ok(Err(e)) => json!({ "error": e.to_string() }),
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
         "clipboard-set" => {
             let _guard = action_lock.lock().await;
             let text = req
@@ -755,12 +781,12 @@ async fn process_serve_req(
 }
 
 fn ensure_openbox_config(paths: &Paths) -> Result<PathBuf> {
-    if paths.openbox_xml.exists() {
-        return Ok(paths.openbox_xml.clone());
-    }
-    let fallback = paths.config_dir.join("openbox.xml");
-    if !fallback.exists() {
-        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    let target = if paths.openbox_xml.exists() {
+        paths.openbox_xml.clone()
+    } else {
+        paths.config_dir.join("openbox.xml")
+    };
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
   <resistance><strength>10</strength><screen_edge_strength>20</screen_edge_strength></resistance>
   <focus><focusNew>yes</focusNew><followMouse>no</followMouse></focus>
@@ -772,13 +798,220 @@ fn ensure_openbox_config(paths: &Paths) -> Result<PathBuf> {
     <keybind key="A-F4"><action name="Close"/></keybind>
   </keyboard>
   <applications>
-    <application class="Chromium" type="normal"><maximized>true</maximized></application>
+    <application class="Chromium" type="normal"><decor>yes</decor></application>
   </applications>
 </openbox_config>
 "#;
-        atomic_write_private(&fallback, xml.as_bytes())?;
+    if !target.exists() {
+        atomic_write_private(&target, xml.as_bytes())?;
+    } else if let Ok(cur) = fs::read_to_string(&target)
+        && (cur.contains("<maximized>true</maximized>") || cur.contains("<maximized>yes</maximized>"))
+    {
+        // Strip legacy forced-maximize so Chromium mission windows can auto-tile side-by-side!
+        let patched = cur
+            .replace("<maximized>true</maximized>", "<decor>yes</decor>")
+            .replace("<maximized>yes</maximized>", "<decor>yes</decor>");
+        let _ = atomic_write_private(&target, patched.as_bytes());
     }
-    Ok(fallback)
+    Ok(target)
+}
+
+/// Strip `<maximized>true|yes</maximized>` from a live bench's openbox.xml and ask Openbox to reload
+/// without restarting the bench or losing any open Chromium session.
+pub fn sync_openbox_no_maximize(paths: &Paths, name: &str) {
+    let ob_path = paths
+        .bench_state(name)
+        .join("config/agent-bench/openbox.xml");
+    let mut changed = false;
+    for candidate in [ob_path, paths.openbox_xml.clone()] {
+        if let Ok(cur) = fs::read_to_string(&candidate)
+            && (cur.contains("<maximized>true</maximized>") || cur.contains("<maximized>yes</maximized>"))
+        {
+            let patched = cur
+                .replace("<maximized>true</maximized>", "<decor>yes</decor>")
+                .replace("<maximized>yes</maximized>", "<decor>yes</decor>");
+            if atomic_write_private(&candidate, patched.as_bytes()).is_ok() {
+                changed = true;
+            }
+        }
+    }
+    if changed
+        && let Ok(sess) = read_session_json(paths, name)
+        && let Some(disp) = sess.get("display").and_then(|v| v.as_str())
+    {
+        let auth = paths.bench_runtime(name).join("Xauthority");
+        let _ = Command::new("openbox")
+            .arg("--reconfigure")
+            .env("DISPLAY", disp)
+            .env("XAUTHORITY", &auth)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Resize a running Xvnc display live via RandR (`VNC-0`) without restarting Xvnc or Chromium.
+pub fn apply_xvnc_randr_resize(display: &str, xauth: &Path, width: u32, height: u32) -> Result<()> {
+    let mode_name = format!("ab_{width}x{height}");
+    let q = Command::new("xrandr")
+        .arg("-q")
+        .env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .output()
+        .context("xrandr -q falhou")?;
+    let q_text = String::from_utf8_lossy(&q.stdout);
+    let output_name = q_text
+        .lines()
+        .find(|l| l.contains(" connected"))
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("VNC-0")
+        .to_string();
+
+    // If the exact mode name isn't registered yet, create a clean 60Hz synthetic RandR modeline.
+    if !q_text.contains(&mode_name) {
+        let h_sync_start = width + 8;
+        let h_sync_end = width + 16;
+        let h_total = width + 24;
+        let v_sync_start = height + 1;
+        let v_sync_end = height + 3;
+        let v_total = height + 6;
+        let px_mhz = (h_total as f64 * v_total as f64 * 60.0) / 1_000_000.0;
+        let new_out = Command::new("xrandr")
+            .args([
+                "--newmode",
+                &mode_name,
+                &format!("{px_mhz:.2}"),
+                &width.to_string(),
+                &h_sync_start.to_string(),
+                &h_sync_end.to_string(),
+                &h_total.to_string(),
+                &height.to_string(),
+                &v_sync_start.to_string(),
+                &v_sync_end.to_string(),
+                &v_total.to_string(),
+                "-hsync",
+                "+vsync",
+            ])
+            .env("DISPLAY", display)
+            .env("XAUTHORITY", xauth)
+            .output()
+            .context("xrandr --newmode falhou")?;
+        if !new_out.status.success() {
+            let err = String::from_utf8_lossy(&new_out.stderr);
+            if !err.contains("BadName") {
+                bail!("xrandr --newmode falhou: {}", err.trim());
+            }
+        }
+    }
+
+    let _ = Command::new("xrandr")
+        .args(["--addmode", &output_name, &mode_name])
+        .env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let set_out = Command::new("xrandr")
+        .args(["--output", &output_name, "--mode", &mode_name])
+        .env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .output()
+        .context("xrandr --output --mode falhou")?;
+    if !set_out.status.success() {
+        bail!(
+            "xrandr --output {output_name} --mode {mode_name} falhou: {}",
+            String::from_utf8_lossy(&set_out.stderr).trim()
+        );
+    }
+    // Repaint dark background to match new dimensions cleanly.
+    let _ = Command::new("xsetroot")
+        .args(["-solid", "#101b29"])
+        .env("DISPLAY", display)
+        .env("XAUTHORITY", xauth)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    Ok(())
+}
+
+fn update_session_geometry(paths: &Paths, name: &str, geom: &str) {
+    let p = paths.bench_runtime(name).join("session.json");
+    if let Ok(text) = fs::read_to_string(&p)
+        && let Ok(mut val) = serde_json::from_str::<Value>(&text)
+    {
+        val["geometry"] = json!(geom);
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            let _ = atomic_write_private(&p, &bytes);
+        }
+    }
+}
+
+fn read_session_json(paths: &Paths, name: &str) -> Result<Value> {
+    let p = paths.bench_runtime(name).join("session.json");
+    let text = fs::read_to_string(&p)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// Read the live `(width, height)` of a running bench (fast path from `session.json`).
+pub fn current_geometry(paths: &Paths, name: &str) -> (u32, u32) {
+    if let Ok(sess) = read_session_json(paths, name)
+        && let Some(g) = sess.get("geometry").and_then(|v| v.as_str())
+        && let Some(dims) = crate::config::parse_geometry(g)
+    {
+        return dims;
+    }
+    (1600, 1000)
+}
+
+/// Read the Chromium `--force-device-scale-factor` for a running bench (default `1.0`).
+/// CDP `Browser.setWindowBounds` operates in DIPs, so X11 pixels must be divided by this scale.
+pub fn current_browser_scale(paths: &Paths, name: &str) -> f64 {
+    if let Ok(sess) = read_session_json(paths, name)
+        && let Some(s) = sess.get("browser_scale").and_then(|v| v.as_str())
+        && let Ok(val) = s.trim().parse::<f64>()
+        && val.is_finite()
+        && val > 0.25
+        && val <= 4.0
+    {
+        return val;
+    }
+    1.0
+}
+
+/// Resize a running bench live to `(width, height)` (clamped to safe bounds).
+/// Works both with v2.1+ `serve` RPC and transparently falls back to direct `xrandr`
+/// on already-running older `serve` instances so live benches never need a restart!
+pub fn resize_bench(paths: &Paths, name: &str, width: i32, height: i32) -> Result<Value> {
+    let name = validate_name(name)?;
+    let (tw, th) = crate::config::clamp_viewport(width, height);
+    let target_geom = format!("{tw}x{th}");
+    sync_openbox_no_maximize(paths, &name);
+
+    match bench_rpc(
+        paths,
+        &name,
+        &json!({ "action": "resize", "width": tw, "height": th }),
+        4,
+    ) {
+        Ok(v) => Ok(v),
+        Err(err) if err.to_string().contains("Ação desconhecida") => {
+            let cur = current_geometry(paths, &name);
+            if cur == (tw, th) {
+                return Ok(json!({ "ok": true, "geometry": target_geom, "changed": false }));
+            }
+            let sess = read_session_json(paths, &name)?;
+            let disp = sess
+                .get("display")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("session.json sem display"))?;
+            let auth = paths.bench_runtime(&name).join("Xauthority");
+            apply_xvnc_randr_resize(disp, &auth, tw, th)?;
+            update_session_geometry(paths, &name, &target_geom);
+            Ok(json!({ "ok": true, "geometry": target_geom, "changed": true, "fallback": "xrandr" }))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {

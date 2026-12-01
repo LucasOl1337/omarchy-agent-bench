@@ -12,7 +12,7 @@
   </keyboard>
   <applications>
     <application class="Chromium" type="normal">
-      <maximized>yes</maximized>
+      <decor>yes</decor>
     </application>
   </applications>
 </openbox_config>

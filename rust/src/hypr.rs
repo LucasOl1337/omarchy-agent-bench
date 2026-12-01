@@ -43,6 +43,8 @@ pub struct HyprClient {
     pub title: String,
     pub workspace: WorkspaceRef,
     #[serde(default)]
+    pub size: [i32; 2],
+    #[serde(default)]
     pub floating: bool,
 }
 

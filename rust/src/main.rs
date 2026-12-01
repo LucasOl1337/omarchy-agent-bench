@@ -140,6 +140,17 @@ enum Cmd {
     Coop { target: Option<String> },
     Resume { target: Option<String> },
     Dock { name: String },
+    /// Tile active mission windows side-by-side inside a bench without overlap
+    Tile {
+        #[arg(default_value = VAULT)]
+        name: String,
+    },
+    /// Resize a bench's Xvnc viewport live (e.g. 2732x1110) and re-tile its Chromium windows
+    Resize {
+        #[arg(default_value = VAULT)]
+        name: String,
+        geometry: String,
+    },
     CloseHere,
     /// Heavy GPU/3D queue (protects human games on RTX 4070)
     Fila {
@@ -545,6 +556,21 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
         Cmd::Dock { name } => {
             let name = normalize_name(&name)?;
             print_json(&views_rpc(paths, "dock", &name)?);
+            Ok(0)
+        }
+        Cmd::Tile { name } => {
+            let name = normalize_name(&name)?;
+            let res = web::tile_bench(paths, &name, true).await?;
+            print_json(&res);
+            Ok(0)
+        }
+        Cmd::Resize { name, geometry } => {
+            let name = normalize_name(&name)?;
+            let (w, h) = crate::config::parse_geometry(&geometry)
+                .ok_or_else(|| anyhow::anyhow!("Geometria inválida '{geometry}'; use LARGURAxALTURA"))?;
+            let res = bench::resize_bench(paths, &name, w as i32, h as i32)?;
+            let tile = web::tile_bench(paths, &name, true).await.ok();
+            print_json(&json!({ "resize": res, "tile": tile }));
             Ok(0)
         }
         Cmd::CloseHere => {

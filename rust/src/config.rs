@@ -12,6 +12,10 @@ pub const EPHEMERAL_MARK: &str = ".efemero";
 pub const CDP_PORT_BASE: u16 = 19000;
 pub const DEFAULT_STATION: u32 = 8;
 pub const DEFAULT_GEOMETRY: &str = "1600x1000";
+pub const MIN_VIEWPORT_WIDTH: u32 = 960;
+pub const MIN_VIEWPORT_HEIGHT: u32 = 640;
+pub const MAX_VIEWPORT_WIDTH: u32 = 3840;
+pub const MAX_VIEWPORT_HEIGHT: u32 = 2160;
 pub const DEFAULT_IDLE_SECONDS: u64 = 15 * 60;
 pub const DEFAULT_GC_DAYS: u64 = 30;
 pub const EPHEMERAL_AUTO_CLEAN_HOURS: u64 = 24;
@@ -496,4 +500,24 @@ pub fn atomic_write_private(path: &Path, content: &[u8]) -> Result<()> {
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Parse `"WxH"` geometry string into `(width, height)`.
+pub fn parse_geometry(geom: &str) -> Option<(u32, u32)> {
+    let (ws, hs) = geom.trim().split_once('x')?;
+    let w = ws.parse::<u32>().ok()?;
+    let h = hs.parse::<u32>().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// Clamp a Hyprland viewer window size to safe, even-dimension Xvnc viewport bounds
+/// so wide monitors use 100% of their area without gray borders while split small monitors
+/// never crush websites into broken mobile layouts.
+pub fn clamp_viewport(width: i32, height: i32) -> (u32, u32) {
+    let w = (width.max(0) as u32).clamp(MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH) & !1;
+    let h = (height.max(0) as u32).clamp(MIN_VIEWPORT_HEIGHT, MAX_VIEWPORT_HEIGHT) & !1;
+    (w, h)
 }

@@ -285,3 +285,72 @@ fn standby_page_generates_dark_file_url_and_idle_url_classifier() {
     assert!(!crate::bench::is_idle_url("https://help.lojasync.napassarela.com/"));
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn clamp_viewport_fits_ultrawide_and_guards_minimum() {
+    use crate::config::{clamp_viewport, parse_geometry};
+
+    assert_eq!(clamp_viewport(2732, 1110), (2732, 1110));
+    assert_eq!(clamp_viewport(2028, 1110), (2028, 1110));
+    assert_eq!(clamp_viewport(1516, 822), (1516, 822));
+    // Odd dimensions rounded down to even
+    assert_eq!(clamp_viewport(2731, 1109), (2730, 1108));
+    // Too-small split clamped to safe floor so sites never break
+    assert_eq!(clamp_viewport(700, 500), (960, 640));
+    assert_eq!(parse_geometry("2732x1110"), Some((2732, 1110)));
+    assert_eq!(parse_geometry("invalid"), None);
+}
+
+#[test]
+fn compute_tile_rects_non_overlapping_for_1_2_3_4_missions() {
+    use crate::web::{TileRect, compute_tile_rects};
+
+    fn overlaps(a: TileRect, b: TileRect) -> bool {
+        a.left < b.left + b.width
+            && a.left + a.width > b.left
+            && a.top < b.top + b.height
+            && a.top + a.height > b.top
+    }
+
+    // 1 mission fills full ultrawide
+    let r1 = compute_tile_rects(2732, 1110, 1);
+    assert_eq!(r1.len(), 1);
+    assert_eq!((r1[0].left, r1[0].top, r1[0].width, r1[0].height), (0, 0, 2732, 1110));
+
+    // 2 missions split 50/50 side-by-side on ultrawide with zero overlap
+    let r2 = compute_tile_rects(2732, 1110, 2);
+    assert_eq!(r2.len(), 2);
+    assert!(!overlaps(r2[0], r2[1]));
+    assert_eq!(r2[0].height, 1110);
+    assert_eq!(r2[1].height, 1110);
+    assert!(r2[0].width >= 1360 && r2[1].width >= 1360);
+
+    // 3 missions on ultrawide -> 3 side-by-side full-height columns
+    let r3_ultra = compute_tile_rects(2732, 1110, 3);
+    assert_eq!(r3_ultra.len(), 3);
+    assert!(r3_ultra.iter().all(|r| r.height == 1110));
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            assert!(!overlaps(r3_ultra[i], r3_ultra[j]));
+        }
+    }
+
+    // 3 missions on 16:9 laptop -> 2 top + 1 full-width bottom
+    let r3_fhd = compute_tile_rects(1516, 822, 3);
+    assert_eq!(r3_fhd.len(), 3);
+    assert_eq!(r3_fhd[2].width, 1516);
+    for i in 0..3 {
+        for j in (i + 1)..3 {
+            assert!(!overlaps(r3_fhd[i], r3_fhd[j]));
+        }
+    }
+
+    // 4 missions -> 2x2 grid with zero overlap
+    let r4 = compute_tile_rects(2732, 1110, 4);
+    assert_eq!(r4.len(), 4);
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert!(!overlaps(r4[i], r4[j]));
+        }
+    }
+}
