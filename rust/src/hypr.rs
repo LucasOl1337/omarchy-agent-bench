@@ -25,8 +25,9 @@ pub struct HyprMonitor {
     pub active_workspace: WorkspaceRef,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct WorkspaceRef {
+    #[serde(default)]
     pub id: i32,
     #[serde(default)]
     pub name: String,
@@ -34,6 +35,7 @@ pub struct WorkspaceRef {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct HyprClient {
+    #[serde(default)]
     pub address: String,
     #[serde(default)]
     pub pid: i32,
@@ -41,6 +43,7 @@ pub struct HyprClient {
     pub class: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub workspace: WorkspaceRef,
     #[serde(default)]
     pub size: [i32; 2],
