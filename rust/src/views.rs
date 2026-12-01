@@ -328,12 +328,16 @@ impl Supervisor {
     /// (clamped to safe bounds so wide monitors have zero gray borders and split screens stay usable).
     /// When a bench resizes, triggers background window re-tiling so Chromium windows immediately fill
     /// the updated canvas.
-    fn fit_viewers_geometry(&mut self) {
+    fn fit_viewers_geometry(&mut self) -> Value {
         if self.entries.is_empty() {
-            return;
+            return json!({ "ok": true, "resized": [], "errors": [] });
         }
-        let Ok(all_clients) = hypr::clients() else {
-            return;
+        let all_clients = match hypr::clients() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("agent-bench-views fit hypr::clients error: {e}");
+                return json!({ "ok": false, "error": e.to_string() });
+            }
         };
         let mut to_resize: Vec<(String, u32, u32)> = Vec::new();
         for (name, entry) in &self.entries {
@@ -342,7 +346,7 @@ impl Supervisor {
             };
             let expected_title = Self::viewer_title(name);
             let Some(win) = all_clients.iter().find(|c| {
-                c.pid == pid as i32 && c.class == "Vncviewer" && c.title == expected_title
+                c.class == "Vncviewer" && (c.pid == pid as i32 || c.title == expected_title)
             }) else {
                 continue;
             };
@@ -350,18 +354,15 @@ impl Supervisor {
                 continue;
             }
             let (tw, th) = crate::config::clamp_viewport(win.size[0], win.size[1]);
-            let prev = self
-                .applied_geometry
-                .get(name)
-                .copied()
-                .unwrap_or_else(|| bench::current_geometry(&self.paths, name));
-            if !self.applied_geometry.contains_key(name)
-                || tw.abs_diff(prev.0) >= 8
-                || th.abs_diff(prev.1) >= 8
-            {
+            let live_cur = bench::current_geometry(&self.paths, name);
+            if tw.abs_diff(live_cur.0) >= 8 || th.abs_diff(live_cur.1) >= 8 {
                 to_resize.push((name.clone(), tw, th));
+            } else {
+                self.applied_geometry.insert(name.clone(), live_cur);
             }
         }
+        let mut resized = Vec::new();
+        let mut errors = Vec::new();
         for (name, tw, th) in to_resize {
             match bench::resize_bench(&self.paths, &name, tw as i32, th as i32) {
                 Ok(res) => {
@@ -369,11 +370,16 @@ impl Supervisor {
                     let changed = res.get("changed").and_then(|v| v.as_bool()).unwrap_or(false);
                     if changed {
                         spawn_background_tile(&self.paths, &name);
+                        resized.push(json!({ "bench": name, "geometry": format!("{tw}x{th}") }));
                     }
                 }
-                Err(_) => {}
+                Err(e) => {
+                    eprintln!("agent-bench-views fit resize {name} ({tw}x{th}) failed: {e}");
+                    errors.push(json!({ "bench": name, "error": e.to_string() }));
+                }
             }
         }
+        json!({ "ok": errors.is_empty(), "resized": resized, "errors": errors })
     }
 
     fn dock(&mut self, name: &str) -> Result<Value> {
@@ -767,10 +773,7 @@ impl Supervisor {
                 self.publish_bar();
                 Ok(json!({ "ok": true }))
             }
-            "fit" => {
-                self.fit_viewers_geometry();
-                Ok(json!({ "ok": true }))
-            }
+            "fit" => Ok(self.fit_viewers_geometry()),
             "refresh" => {
                 self.refresh_layout();
                 self.scan_benches();

@@ -583,21 +583,45 @@ async fn sync_stage_layout(
         return Ok(false);
     }
 
-    // Filter candidates to live pages; if none active (e.g. bench is on standby), fit the first live page full-viewport.
+    // Filter candidates to live pages; if none active in the last 3 min (e.g. manual `tile` on an idle bench),
+    // pick the most recently updated live mission tab, or fall back to the first live page (e.g. standby.html).
     let mut active_pairs: Vec<(String, String)> = candidates
         .into_iter()
         .filter(|(_, t, _)| live_page_ids.contains(t))
         .map(|(m, t, _)| (m, t))
         .collect();
 
-    if active_pairs.is_empty()
-        && let Some(first_tid) = targets_raw
+    if active_pairs.is_empty() {
+        let mut fallback_mission: Option<(f64, String, String)> = None;
+        if let Ok(rd) = fs::read_dir(paths.bench_state(bench_name).join("web-missions")) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(m_name) = p.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let Ok(text) = fs::read_to_string(&p)
+                    && let Ok(st) = serde_json::from_str::<MissionState>(&text)
+                    && (current_browser.is_empty() || st.browser.is_empty() || st.browser == current_browser)
+                    && let Some(live_tid) = st.tabs.keys().rev().find(|t| live_page_ids.contains(*t))
+                    && fallback_mission.as_ref().is_none_or(|(ts, _, _)| st.last_updated > *ts)
+                {
+                    fallback_mission = Some((st.last_updated, m_name.to_string(), live_tid.clone()));
+                }
+            }
+        }
+        if let Some((_, m, t)) = fallback_mission {
+            active_pairs.push((m, t));
+        } else if let Some(first_tid) = targets_raw
             .iter()
             .filter(|info| info.get("type").and_then(|v| v.as_str()) == Some("page"))
             .filter_map(|info| info.get("targetId").and_then(|v| v.as_str()))
             .next()
-    {
-        active_pairs.push(("_standby".to_string(), first_tid.to_string()));
+        {
+            active_pairs.push(("_standby".to_string(), first_tid.to_string()));
+        }
     }
 
     // Resolve unique Chromium windowIds for stage targets.
@@ -626,7 +650,10 @@ async fn sync_stage_layout(
     let rects = compute_tile_rects(dip_w, dip_h, stage_entries.len());
     let mut slots = Vec::with_capacity(stage_entries.len());
 
-    for ((mission, tid, wid, wstate), rect) in stage_entries.into_iter().zip(rects.into_iter()) {
+    // First pass: restore any maximized/minimized stage windows to `normal` so Openbox completes
+    // its X11 Unmaximize/Restore before we apply exact tile bounds!
+    let mut restored_any = false;
+    for (_, _, wid, wstate) in &stage_entries {
         if wstate != "normal" {
             let _ = cdp
                 .call(
@@ -635,7 +662,14 @@ async fn sync_stage_layout(
                     None,
                 )
                 .await;
+            restored_any = true;
         }
+    }
+    if restored_any {
+        tokio::time::sleep(Duration::from_millis(90)).await;
+    }
+
+    for ((mission, tid, wid, _), rect) in stage_entries.into_iter().zip(rects.into_iter()) {
         let _ = cdp
             .call(
                 "Browser.setWindowBounds",
