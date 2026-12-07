@@ -151,6 +151,8 @@ enum Cmd {
         name: String,
         geometry: String,
     },
+    /// Rebalance viewers across each Station's monitors and fit Xvnc viewports
+    Rebalance,
     CloseHere,
     /// Heavy GPU/3D queue (protects human games on RTX 4070)
     Fila {
@@ -571,6 +573,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             let res = bench::resize_bench(paths, &name, w as i32, h as i32)?;
             let tile = web::tile_bench(paths, &name, true).await.ok();
             print_json(&json!({ "resize": res, "tile": tile }));
+            Ok(0)
+        }
+        Cmd::Rebalance => {
+            print_json(&views_rpc(paths, "rebalance", "")?);
             Ok(0)
         }
         Cmd::CloseHere => {

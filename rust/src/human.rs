@@ -1,5 +1,5 @@
 use crate::bench;
-use crate::config::{BenchConfig, Paths, resolve_layout};
+use crate::config::{BenchConfig, Paths, resolve_layout, resolve_layout_for_bench};
 use crate::control::views_rpc;
 use crate::hypr;
 use crate::profiles::ProfileCatalog;
@@ -57,8 +57,9 @@ pub fn visit(paths: &Paths, cfg: &BenchConfig, target: Option<&str>) -> Result<V
 
     // Named bench target: ensure viewer, switch to its Station/workspace, focus its window & enable coop.
     let view = views_rpc(paths, "ensure", raw)?;
-    if let Some(st) = layout.station {
-        hypr::switch_station(st, &layout.workspaces)?;
+    let bench_layout = resolve_layout_for_bench(paths, cfg, raw, &layout, &live_mons);
+    if let Some(st) = bench_layout.station {
+        hypr::switch_station(st, &bench_layout.workspaces)?;
     } else if let Some(ws) = view.get("workspace").and_then(|v| v.as_i64()) {
         hypr::focus_workspace(ws as i32)?;
     }

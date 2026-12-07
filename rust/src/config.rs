@@ -26,8 +26,11 @@ pub const MAX_MISSION_TABS: usize = 2;
 #[serde(default)]
 pub struct BenchConfig {
     /// Dedicated Station number (1..10) when yakumy.station is active.
-    /// With 3 monitors, Station 8 maps to workspaces [22, 23, 24].
+    /// With 3 monitors, Station 9 maps to workspaces [25, 26, 27].
     pub station: Option<u32>,
+    /// Per-bench Station overrides (e.g. `dailywork-campanhas = 7` so it lives on DailyWork's Station 7).
+    #[serde(default)]
+    pub bench_stations: BTreeMap<String, u32>,
     /// Preferred monitor name or description substring for the vault (`cofre`).
     /// Defaults to the widest landscape monitor (e.g. 3440x1440 ultrawide DP-3).
     pub vault_monitor: Option<String>,
@@ -49,6 +52,7 @@ impl Default for BenchConfig {
     fn default() -> Self {
         Self {
             station: None,
+            bench_stations: BTreeMap::new(),
             vault_monitor: None,
             geometry: DEFAULT_GEOMETRY.to_string(),
             remote_resize: false,
@@ -239,7 +243,65 @@ struct StationMappingInner {
     outputs: Vec<String>,
 }
 
+/// Resolve Station N's workspace layout using yakumy.station outputs (or live monitors).
+pub fn resolve_station_layout(
+    paths: &Paths,
+    station_num: u32,
+    vault_monitor: Option<&str>,
+    live_monitors: &[(String, u32, u32, String)],
+) -> WorkspaceLayout {
+    let xdg_config = paths.config_dir.parent().unwrap_or(&paths.home);
+    let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
+    let station_cfg_path = xdg_config.join("omarchy/station/config.json");
+    let station_map_path = xdg_state.join("omarchy/station/workspace-map.json");
+
+    let station_cfg: Option<StationConfigFile> = fs::read_to_string(&station_cfg_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let station_num = station_num.max(1);
+    let outputs: Vec<String> = fs::read_to_string(&station_map_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<StationMapFile>(&s).ok())
+        .and_then(|m| m.mapping)
+        .map(|m| m.outputs)
+        .filter(|v| !v.is_empty())
+        .or_else(|| station_cfg.map(|c| c.enabled).filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| {
+            if !live_monitors.is_empty() {
+                live_monitors.iter().map(|m| m.0.clone()).collect()
+            } else {
+                vec!["HDMI-A-1".into(), "DP-1".into(), "DP-3".into()]
+            }
+        });
+
+    let n = outputs.len() as i32;
+    let mut workspaces = Vec::with_capacity(outputs.len());
+    let mut workspace_monitors = BTreeMap::new();
+    for (i, output) in outputs.iter().enumerate() {
+        // Exact yakumy.station Grid.js formula: (s - 1) * n + i + 1
+        let ws_id = (station_num as i32 - 1) * n + (i as i32) + 1;
+        workspaces.push(ws_id);
+        workspace_monitors.insert(ws_id, output.clone());
+    }
+
+    let vault_ws = pick_vault_workspace(&workspace_monitors, vault_monitor, live_monitors);
+
+    WorkspaceLayout {
+        mode: LayoutMode::Station,
+        station: Some(station_num),
+        workspaces,
+        workspace_monitors,
+        vault_workspace: vault_ws,
+    }
+}
+
 /// Resolve workspace layout from config, yakumy.station files, or legacy workspaces file.
+/// Precedence:
+/// 1. Explicit `cfg.workspaces` in `config.toml`
+/// 2. Station mode (`cfg.station` in `config.toml` or active `yakumy.station` in `station` mode)
+/// 3. Legacy `~/.config/agent-bench/workspaces` file (notebooks / non-Station machines)
+/// 4. Default classic range 6–11
 pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String, u32, u32, String)]) -> WorkspaceLayout {
     if let Some(explicit) = &cfg.workspaces
         && !explicit.is_empty()
@@ -253,12 +315,11 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
         };
     }
 
-    // Check if yakumy.station is installed & in station mode, OR explicitly configured via cfg.station.
     let xdg_config = paths.config_dir.parent().unwrap_or(&paths.home);
     let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
-    let station_cfg_path = xdg_config.join("omarchy/station/config.json");
-    let station_map_path = xdg_state.join("omarchy/station/workspace-map.json");
 
+    // Check if yakumy.station is installed & in station mode, OR explicitly configured via cfg.station.
+    let station_cfg_path = xdg_config.join("omarchy/station/config.json");
     let station_cfg: Option<StationConfigFile> = fs::read_to_string(&station_cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
@@ -269,57 +330,22 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
 
     if cfg.station.is_some() || station_mode_active {
         let station_num = cfg.station.unwrap_or(DEFAULT_STATION).max(1);
-        let outputs: Vec<String> = fs::read_to_string(&station_map_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<StationMapFile>(&s).ok())
-            .and_then(|m| m.mapping)
-            .map(|m| m.outputs)
-            .filter(|v| !v.is_empty())
-            .or_else(|| station_cfg.map(|c| c.enabled).filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| {
-                if !live_monitors.is_empty() {
-                    live_monitors.iter().map(|m| m.0.clone()).collect()
-                } else {
-                    vec!["HDMI-A-1".into(), "DP-1".into(), "DP-3".into()]
-                }
-            });
-
-        let n = outputs.len() as i32;
-        let mut workspaces = Vec::with_capacity(outputs.len());
-        let mut workspace_monitors = BTreeMap::new();
-        for (i, output) in outputs.iter().enumerate() {
-            // Exact yakumy.station Grid.js formula: (s - 1) * n + i + 1
-            let ws_id = (station_num as i32 - 1) * n + (i as i32) + 1;
-            workspaces.push(ws_id);
-            workspace_monitors.insert(ws_id, output.clone());
-        }
-
-        // Pick vault monitor: explicit config > widest monitor (e.g. 3440x1440 ultrawide) > last/center monitor.
-        let vault_ws = pick_vault_workspace(&workspace_monitors, cfg.vault_monitor.as_deref(), live_monitors);
-
-        return WorkspaceLayout {
-            mode: LayoutMode::Station,
-            station: Some(station_num),
-            workspaces,
-            workspace_monitors,
-            vault_workspace: vault_ws,
-        };
+        return resolve_station_layout(paths, station_num, cfg.vault_monitor.as_deref(), live_monitors);
     }
 
-    // Legacy Omarchy 4.5 workspaces file (~/.config/agent-bench/workspaces)
+    // Legacy Omarchy 4.5 workspaces file (~/.config/agent-bench/workspaces) for non-Station hosts.
     let ws_file = paths.config_dir.join("workspaces");
     let state_file = xdg_state.join("omarchy/monitor-workspaces");
     if let Some(ws) = parse_legacy_workspaces(
         &fs::read_to_string(&ws_file).unwrap_or_default(),
         &fs::read_to_string(&state_file).unwrap_or_default(),
     ) {
-        let vault_workspace = ws[0];
         return WorkspaceLayout {
             mode: LayoutMode::Classic,
             station: None,
-            workspaces: ws,
+            workspaces: ws.clone(),
             workspace_monitors: BTreeMap::new(),
-            vault_workspace,
+            vault_workspace: ws[0],
         };
     }
 
@@ -330,6 +356,27 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
         workspace_monitors: BTreeMap::new(),
         vault_workspace: 6,
     }
+}
+
+/// Resolve the effective workspace layout for a specific bench name, honoring `[bench_stations]` overrides.
+pub fn resolve_layout_for_bench(
+    paths: &Paths,
+    cfg: &BenchConfig,
+    bench_name: &str,
+    default_layout: &WorkspaceLayout,
+    live_monitors: &[(String, u32, u32, String)],
+) -> WorkspaceLayout {
+    if let Some(&override_station) = cfg.bench_stations.get(bench_name)
+        && override_station >= 1
+    {
+        return resolve_station_layout(
+            paths,
+            override_station,
+            cfg.vault_monitor.as_deref(),
+            live_monitors,
+        );
+    }
+    default_layout.clone()
 }
 
 fn pick_vault_workspace(
@@ -520,4 +567,25 @@ pub fn clamp_viewport(width: i32, height: i32) -> (u32, u32) {
     let w = (width.max(0) as u32).clamp(MIN_VIEWPORT_WIDTH, MAX_VIEWPORT_WIDTH) & !1;
     let h = (height.max(0) as u32).clamp(MIN_VIEWPORT_HEIGHT, MAX_VIEWPORT_HEIGHT) & !1;
     (w, h)
+}
+
+/// Convert a Hyprland logical client size into the target Xvnc viewport dimensions.
+/// When an XWayland viewer (`vncviewer`) runs under `xwayland:force_zero_scaling = true`,
+/// its X11 framebuffer is in physical monitor pixels (`logical * scale`), so we multiply
+/// by the monitor scale to eliminate gray margins and double-shrinking inside Chromium.
+pub fn viewer_target_viewport(
+    logical_w: i32,
+    logical_h: i32,
+    monitor_scale: f64,
+    is_xwayland: bool,
+    force_zero_scaling: bool,
+) -> (u32, u32) {
+    let scale = if is_xwayland && force_zero_scaling && monitor_scale.is_finite() && monitor_scale > 0.25 {
+        monitor_scale
+    } else {
+        1.0
+    };
+    let eff_w = ((logical_w.max(0) as f64) * scale).round() as i32;
+    let eff_h = ((logical_h.max(0) as f64) * scale).round() as i32;
+    clamp_viewport(eff_w, eff_h)
 }

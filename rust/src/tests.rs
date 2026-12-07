@@ -354,3 +354,123 @@ fn compute_tile_rects_non_overlapping_for_1_2_3_4_missions() {
         }
     }
 }
+
+#[test]
+fn station_9_takes_precedence_over_legacy_workspaces_file_and_honors_bench_overrides() {
+    use crate::config::resolve_layout_for_bench;
+    use std::collections::BTreeMap;
+
+    let (root, paths) = temp_paths("station9-override");
+    fs::create_dir_all(&paths.config_dir).unwrap();
+    // Even if a stale legacy `~/.config/agent-bench/workspaces` exists with `26-30`,
+    // explicit `station = 9` in config.toml MUST win so Station 9 owns [25, 26, 27].
+    fs::write(paths.config_dir.join("workspaces"), "26-30\n").unwrap();
+
+    let mut bench_stations = BTreeMap::new();
+    bench_stations.insert("dailywork-campanhas".into(), 7);
+    let cfg = BenchConfig {
+        station: Some(9),
+        bench_stations,
+        ..Default::default()
+    };
+    let monitors = vec![
+        ("HDMI-A-1".into(), 1920, 1080, "Samsung LS27".into()),
+        ("DP-1".into(), 2560, 1440, "ASUS VG32VQ1B".into()),
+        ("DP-3".into(), 3440, 1440, "ASUS VG34WQML5A".into()),
+    ];
+
+    let default_layout = resolve_layout(&paths, &cfg, &monitors);
+    assert_eq!(default_layout.mode, LayoutMode::Station);
+    assert_eq!(default_layout.station, Some(9));
+    assert_eq!(default_layout.workspaces, vec![25, 26, 27]);
+    assert_eq!(default_layout.vault_workspace, 27);
+
+    // Regular bench stays on Station 9
+    let cofre_layout = resolve_layout_for_bench(&paths, &cfg, "cofre", &default_layout, &monitors);
+    assert_eq!(cofre_layout.station, Some(9));
+    assert_eq!(cofre_layout.workspaces, vec![25, 26, 27]);
+
+    // DailyWork override routes `dailywork-campanhas` to Station 7 [19, 20, 21]
+    let dw_layout = resolve_layout_for_bench(
+        &paths,
+        &cfg,
+        "dailywork-campanhas",
+        &default_layout,
+        &monitors,
+    );
+    assert_eq!(dw_layout.station, Some(7));
+    assert_eq!(dw_layout.workspaces, vec![19, 20, 21]);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn area_proportional_distribution_fills_empty_monitors_then_balances_by_screen_area() {
+    use crate::views::ideal_station_counts;
+    use std::collections::BTreeMap;
+
+    let (root, paths) = temp_paths("station9-balance");
+    let cfg = BenchConfig {
+        station: Some(9),
+        ..Default::default()
+    };
+    let monitors = vec![
+        ("HDMI-A-1".into(), 1920, 1080, "Samsung LS27".into()),
+        ("DP-1".into(), 2560, 1440, "ASUS VG32VQ1B".into()),
+        ("DP-3".into(), 3440, 1440, "ASUS VG34WQML5A".into()),
+    ];
+    let layout = resolve_layout(&paths, &cfg, &monitors);
+    // Logical areas at scale 1.25: HDMI-A-1 (25)=1536x864, DP-1 (26)=2048x1152, DP-3 (27)=2752x1152
+    let mut areas = BTreeMap::new();
+    areas.insert(25, 1536 * 864);
+    areas.insert(26, 2048 * 1152);
+    areas.insert(27, 2752 * 1152);
+    let empty_base = BTreeMap::new();
+
+    // 3 benches -> 1 on each monitor (no idle screen!)
+    let b3: Vec<String> = vec!["cofre", "a", "b"].into_iter().map(String::from).collect();
+    let c3 = ideal_station_counts(&b3, &layout, &areas, &empty_base);
+    assert_eq!((c3[&25], c3[&26], c3[&27]), (1, 1, 1));
+
+    // 6 benches -> ultrawide DP-3 gets 3, QHD DP-1 gets 2, FHD HDMI-A-1 gets 1
+    let b6: Vec<String> = vec!["cofre", "a", "b", "c", "d", "e"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let c6 = ideal_station_counts(&b6, &layout, &areas, &empty_base);
+    assert_eq!((c6[&25], c6[&26], c6[&27]), (1, 2, 3));
+
+    // 8 benches -> 2 on HDMI-A-1, 3 on DP-1, 3 on DP-3 (avoids 1/8 dwindle spiral cramping!)
+    let b8: Vec<String> = vec!["cofre", "a", "b", "c", "d", "e", "f", "g"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let c8 = ideal_station_counts(&b8, &layout, &areas, &empty_base);
+    assert_eq!((c8[&25], c8[&26], c8[&27]), (2, 3, 3));
+
+    // Station 7 with DailyWork app already occupying ws 21 (DP-3):
+    // `dailywork-campanhas` should pick the largest EMPTY monitor -> DP-1 (ws 20)!
+    let s7 = crate::config::resolve_station_layout(&paths, 7, None, &monitors);
+    let mut s7_areas = BTreeMap::new();
+    s7_areas.insert(19, 1536 * 864);
+    s7_areas.insert(20, 2048 * 1152);
+    s7_areas.insert(21, 2752 * 1152);
+    let mut s7_base = BTreeMap::new();
+    s7_base.insert(21, 1); // DailyWork app on DP-3
+    let c_dw = ideal_station_counts(&["dailywork-campanhas".into()], &s7, &s7_areas, &s7_base);
+    assert_eq!((c_dw[&19], c_dw[&20], c_dw[&21]), (0, 1, 0));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn viewer_target_viewport_scales_xwayland_physical_pixels_under_force_zero_scaling() {
+    use crate::config::viewer_target_viewport;
+
+    // XWayland Vncviewer on 1.25x monitor with force_zero_scaling=true -> physical pixels!
+    assert_eq!(viewer_target_viewport(2732, 1110, 1.25, true, true), (3414, 1388));
+    assert_eq!(viewer_target_viewport(1011, 1110, 1.25, true, true), (1264, 1388));
+    assert_eq!(viewer_target_viewport(1516, 822, 1.25, true, true), (1894, 1028));
+    // Native Wayland or force_zero_scaling=false -> logical pixels unchanged
+    assert_eq!(viewer_target_viewport(1516, 822, 1.25, false, true), (1516, 822));
+    assert_eq!(viewer_target_viewport(1516, 822, 1.25, true, false), (1516, 822));
+}

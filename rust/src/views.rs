@@ -1,7 +1,8 @@
 use crate::bench;
 use crate::config::{
     BenchConfig, LayoutMode, Paths, VAULT, WorkspaceLayout, atomic_write_private,
-    ensure_private_dir, resolve_layout, unix_now, validate_name,
+    ensure_private_dir, resolve_layout, resolve_layout_for_bench, unix_now, validate_name,
+    viewer_target_viewport,
 };
 use crate::control::{
     ControlMode, FileLock, bench_rpc, last_activity, load_owner, mode_of,
@@ -37,11 +38,104 @@ pub struct ViewEntry {
     pub peeked_workspace: Option<i32>,
 }
 
+/// Estimate the smallest tile area under Hyprland's default `dwindle` spiral layout
+/// when a monitor of `area` hosts `count` windows:
+/// 1 -> area, 2 -> area/2, 3 -> area/4, 4 -> area/8, ...
+fn dwindle_min_tile_area(area: u64, count: usize) -> u64 {
+    let shift = count.saturating_sub(1).min(20) as u32;
+    area >> shift
+}
+
+/// Pure slot-selection helper for Station & Classic layouts.
+/// - `cofre` always prefers `layout.vault_workspace` (widest monitor).
+/// - In Station mode:
+///   1. Prefer empty monitors first (largest logical area first) so no screen sits idle.
+///   2. Otherwise maximize the resulting smallest-tile area under Hyprland's dwindle layout
+///      (`area >> count`), preventing 1/8 spiral cramping on one monitor while another has room.
+pub fn choose_station_workspace(
+    bench_name: &str,
+    layout: &WorkspaceLayout,
+    monitor_areas: &BTreeMap<i32, u64>,
+    counts: &BTreeMap<i32, usize>,
+) -> i32 {
+    if bench_name == VAULT {
+        return layout.vault_workspace;
+    }
+
+    if layout.mode == LayoutMode::Station {
+        let empty_best = layout
+            .workspaces
+            .iter()
+            .copied()
+            .filter(|ws| counts.get(ws).copied().unwrap_or(0) == 0)
+            .max_by_key(|ws| {
+                let area = monitor_areas.get(ws).copied().unwrap_or(0);
+                (area, std::cmp::Reverse(*ws))
+            });
+        if let Some(ws) = empty_best {
+            return ws;
+        }
+
+        let best = layout.workspaces.iter().copied().max_by_key(|ws| {
+            let cnt = counts.get(ws).copied().unwrap_or(0);
+            let area = monitor_areas.get(ws).copied().unwrap_or(1_000_000);
+            let min_tile_after = dwindle_min_tile_area(area, cnt + 1);
+            (min_tile_after, std::cmp::Reverse(cnt), area, std::cmp::Reverse(*ws))
+        });
+        if let Some(ws) = best {
+            return ws;
+        }
+    }
+
+    layout
+        .workspaces
+        .iter()
+        .copied()
+        .min_by_key(|ws| {
+            let cnt = counts.get(ws).copied().unwrap_or(0);
+            let area = monitor_areas.get(ws).copied().unwrap_or(0);
+            (cnt, std::cmp::Reverse(area), *ws)
+        })
+        .unwrap_or(layout.vault_workspace)
+}
+
+/// Compute ideal target viewer counts per workspace in a Station given `benches`,
+/// monitor logical areas, and non-viewer background window counts (`base_counts`).
+pub fn ideal_station_counts(
+    benches: &[String],
+    layout: &WorkspaceLayout,
+    monitor_areas: &BTreeMap<i32, u64>,
+    base_counts: &BTreeMap<i32, usize>,
+) -> BTreeMap<i32, usize> {
+    let mut sim_counts: BTreeMap<i32, usize> = layout
+        .workspaces
+        .iter()
+        .map(|&ws| (ws, base_counts.get(&ws).copied().unwrap_or(0)))
+        .collect();
+    let mut viewer_targets: BTreeMap<i32, usize> =
+        layout.workspaces.iter().map(|&ws| (ws, 0usize)).collect();
+
+    let mut ordered: Vec<&str> = benches.iter().map(String::as_str).collect();
+    ordered.sort_by(|a, b| match (*a == VAULT, *b == VAULT) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.cmp(b),
+    });
+
+    for name in ordered {
+        let ws = choose_station_workspace(name, layout, monitor_areas, &sim_counts);
+        *sim_counts.entry(ws).or_insert(0) += 1;
+        *viewer_targets.entry(ws).or_insert(0) += 1;
+    }
+    viewer_targets
+}
+
 struct Supervisor {
     paths: Paths,
     cfg: BenchConfig,
     layout: WorkspaceLayout,
-    monitor_areas: BTreeMap<i32, u64>,
+    live_monitors: Vec<(String, u32, u32, String)>,
+    monitor_logical_areas: HashMap<String, u64>,
     entries: BTreeMap<String, ViewEntry>,
     processes: HashMap<String, Child>,
     retry_at: HashMap<String, Instant>,
@@ -52,31 +146,47 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn compute_monitor_areas(
-        layout: &WorkspaceLayout,
-        live_mons: &[(String, u32, u32, String)],
-    ) -> BTreeMap<i32, u64> {
-        let by_name: HashMap<&str, u64> = live_mons
-            .iter()
-            .map(|(n, w, h, _)| (n.as_str(), (*w as u64) * (*h as u64)))
-            .collect();
+    fn snapshot_live_monitors() -> (Vec<(String, u32, u32, String)>, HashMap<String, u64>) {
+        let mons = hypr::monitors().unwrap_or_default();
+        let mut live = Vec::with_capacity(mons.len());
+        let mut logical_areas = HashMap::with_capacity(mons.len());
+        for m in mons {
+            let scale = if m.scale.is_finite() && m.scale > 0.25 {
+                m.scale
+            } else {
+                1.0
+            };
+            let lw = ((m.width as f64) / scale).round().max(1.0) as u64;
+            let lh = ((m.height as f64) / scale).round().max(1.0) as u64;
+            logical_areas.insert(m.name.clone(), lw * lh);
+            live.push((m.name, m.width, m.height, m.description));
+        }
+        (live, logical_areas)
+    }
+
+    fn compute_monitor_areas(&self, layout: &WorkspaceLayout) -> BTreeMap<i32, u64> {
         let mut areas = BTreeMap::new();
         for (&ws, mon_name) in &layout.workspace_monitors {
-            if let Some(&area) = by_name.get(mon_name.as_str()) {
+            if let Some(&area) = self.monitor_logical_areas.get(mon_name) {
                 areas.insert(ws, area);
             }
         }
         areas
     }
 
+    fn layout_for_bench(&self, name: &str) -> WorkspaceLayout {
+        resolve_layout_for_bench(
+            &self.paths,
+            &self.cfg,
+            name,
+            &self.layout,
+            &self.live_monitors,
+        )
+    }
+
     fn new(paths: Paths, cfg: BenchConfig) -> Self {
-        let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| (m.name, m.width, m.height, m.description))
-            .collect();
-        let layout = resolve_layout(&paths, &cfg, &live_mons);
-        let monitor_areas = Self::compute_monitor_areas(&layout, &live_mons);
+        let (live_monitors, monitor_logical_areas) = Self::snapshot_live_monitors();
+        let layout = resolve_layout(&paths, &cfg, &live_monitors);
         let mut entries = BTreeMap::new();
         if let Ok(text) = fs::read_to_string(paths.views_json())
             && let Ok(old) = serde_json::from_str::<BTreeMap<String, ViewEntry>>(&text)
@@ -91,7 +201,8 @@ impl Supervisor {
             paths,
             cfg,
             layout,
-            monitor_areas,
+            live_monitors,
+            monitor_logical_areas,
             entries,
             processes: HashMap::new(),
             retry_at: HashMap::new(),
@@ -103,33 +214,35 @@ impl Supervisor {
     }
 
     fn refresh_layout(&mut self) {
-        let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| (m.name, m.width, m.height, m.description))
-            .collect();
-        self.layout = resolve_layout(&self.paths, &self.cfg, &live_mons);
-        self.monitor_areas = Self::compute_monitor_areas(&self.layout, &live_mons);
+        self.cfg = self.paths.load_config();
+        let (live_monitors, monitor_logical_areas) = Self::snapshot_live_monitors();
+        self.live_monitors = live_monitors;
+        self.monitor_logical_areas = monitor_logical_areas;
+        self.layout = resolve_layout(&self.paths, &self.cfg, &self.live_monitors);
     }
 
-    /// Pick best workspace slot for a bench:
-    /// - In Station mode (3 monitors): `cofre` goes to the ultrawide center monitor (`vault_workspace`);
-    ///   other benches balance across the lateral monitors first (preferring larger monitor area on ties),
-    ///   then least-loaded monitor overall.
-    /// - In Classic mode: first free unused workspace in the configured range.
-    fn pick_slot(&self, name: &str) -> (i32, Option<String>) {
-        if name == VAULT {
-            let ws = self.layout.vault_workspace;
-            let mon = self.layout.workspace_monitors.get(&ws).cloned();
-            return (ws, mon);
+    fn non_viewer_counts(&self, layout: &WorkspaceLayout) -> BTreeMap<i32, usize> {
+        let mut counts: BTreeMap<i32, usize> =
+            layout.workspaces.iter().map(|&w| (w, 0usize)).collect();
+        if let Ok(clients) = hypr::clients() {
+            for c in clients {
+                if c.class != "Vncviewer"
+                    && let Some(cnt) = counts.get_mut(&c.workspace.id)
+                {
+                    *cnt += 1;
+                }
+            }
         }
+        counts
+    }
 
-        let mut counts: BTreeMap<i32, usize> = self
-            .layout
-            .workspaces
-            .iter()
-            .map(|&w| (w, 0usize))
-            .collect();
+    /// Pick best workspace slot for a bench on its assigned Station (default Station 9,
+    /// or per-bench override like `dailywork-campanhas = 7`), distributing proportionally
+    /// across available monitors and respecting non-viewer apps already on that Station.
+    fn pick_slot(&self, name: &str) -> (i32, Option<String>) {
+        let bench_layout = self.layout_for_bench(name);
+        let areas = self.compute_monitor_areas(&bench_layout);
+        let mut counts = self.non_viewer_counts(&bench_layout);
         for (other_name, entry) in &self.entries {
             if other_name != name
                 && let Some(c) = counts.get_mut(&entry.workspace)
@@ -137,34 +250,225 @@ impl Supervisor {
                 *c += 1;
             }
         }
+        let chosen = choose_station_workspace(name, &bench_layout, &areas, &counts);
+        (chosen, bench_layout.workspace_monitors.get(&chosen).cloned())
+    }
 
-        if self.layout.mode == LayoutMode::Station {
-            // Keep vault_workspace clean for `cofre` while lateral monitors have room (< 3 benches each).
-            // On ties, prefer the wider/higher-area lateral monitor (e.g. 2560x1440 DP-1 before 1920x1080 HDMI-A-1).
-            let lateral_best = counts
-                .iter()
-                .filter(|&(&ws, _)| ws != self.layout.vault_workspace)
-                .min_by_key(|&(&ws, &cnt)| {
-                    let area = self.monitor_areas.get(&ws).copied().unwrap_or(0);
-                    (cnt, std::cmp::Reverse(area), ws)
-                })
-                .map(|(&ws, &cnt)| (ws, cnt));
-            if let Some((ws, cnt)) = lateral_best
-                && cnt < 3
+    /// Rebalance viewers across each Station's monitors:
+    /// - Moves any viewer currently outside its assigned Station (e.g. legacy 28-30 or Station 7 override).
+    /// - Rebalances monitors within each Station when counts deviate from the area-proportional ideal
+    ///   (e.g. a monitor became empty after a bench closed, or `cofre` isn't on the ultrawide).
+    /// - Never moves viewers that are currently `peeked` or under active human/coop control.
+    fn rebalance_viewers(&mut self) -> Value {
+        let mut moved = Vec::new();
+        let all_clients = hypr::clients().unwrap_or_default();
+
+        // Group active benches by their resolved Station key (Some(station_num) or None for Classic).
+        let mut groups: BTreeMap<Option<u32>, (WorkspaceLayout, Vec<String>)> = BTreeMap::new();
+        for name in self.entries.keys() {
+            let bl = self.layout_for_bench(name);
+            let key = bl.station;
+            groups
+                .entry(key)
+                .or_insert_with(|| (bl, Vec::new()))
+                .1
+                .push(name.clone());
+        }
+
+        let mut registry_dirty = false;
+
+        for (_station_key, (group_layout, names)) in groups {
+            let areas = self.compute_monitor_areas(&group_layout);
+            let mut base_counts: BTreeMap<i32, usize> =
+                group_layout.workspaces.iter().map(|&w| (w, 0usize)).collect();
+            for c in &all_clients {
+                if c.class != "Vncviewer"
+                    && let Some(cnt) = base_counts.get_mut(&c.workspace.id)
+                {
+                    *cnt += 1;
+                }
+            }
+
+            let target_counts = ideal_station_counts(&names, &group_layout, &areas, &base_counts);
+
+            // Track movable vs pinned (peeked / human / coop) benches.
+            let mut actual_counts: BTreeMap<i32, usize> =
+                group_layout.workspaces.iter().map(|&w| (w, 0usize)).collect();
+            let mut out_of_station = Vec::new();
+
+            for name in &names {
+                let Some(entry) = self.entries.get(name) else {
+                    continue;
+                };
+                if group_layout.contains(entry.workspace) {
+                    *actual_counts.entry(entry.workspace).or_insert(0) += 1;
+                } else {
+                    out_of_station.push(name.clone());
+                }
+            }
+
+            let is_movable = |paths: &Paths, entry: &ViewEntry, name: &str| -> bool {
+                if entry.peeked_workspace.is_some() {
+                    return false;
+                }
+                let rt = paths.bench_runtime(name);
+                !rt.join("human-control").exists() && !rt.join("human-coop").exists()
+            };
+
+            // 1. Ensure `cofre` is on `vault_workspace` if movable.
+            if names.iter().any(|n| n == VAULT)
+                && let Some(entry) = self.entries.get(VAULT).cloned()
+                && entry.workspace != group_layout.vault_workspace
+                && is_movable(&self.paths, &entry, VAULT)
             {
-                return (ws, self.layout.workspace_monitors.get(&ws).cloned());
+                let old_ws = entry.workspace;
+                let new_ws = group_layout.vault_workspace;
+                if let Some(c) = actual_counts.get_mut(&old_ws) {
+                    *c = c.saturating_sub(1);
+                }
+                *actual_counts.entry(new_ws).or_insert(0) += 1;
+                out_of_station.retain(|n| n != VAULT);
+                let new_mon = group_layout.workspace_monitors.get(&new_ws).cloned();
+                if let Some(e) = self.entries.get_mut(VAULT) {
+                    e.workspace = new_ws;
+                    e.monitor = new_mon.clone();
+                }
+                if let Some(win) = self.find_viewer_window(VAULT)
+                    && win.workspace.id != new_ws
+                {
+                    let _ = hypr::move_window_silent(&win.address, new_ws);
+                }
+                moved.push(json!({ "bench": VAULT, "from": old_ws, "to": new_ws, "monitor": new_mon }));
+                registry_dirty = true;
+            }
+
+            // 2. Relocate any bench currently outside its Station's workspaces.
+            for name in out_of_station {
+                let Some(entry) = self.entries.get(&name).cloned() else {
+                    continue;
+                };
+                if !is_movable(&self.paths, &entry, &name) {
+                    continue;
+                }
+                let mut combined = base_counts.clone();
+                for (&ws, &cnt) in &actual_counts {
+                    *combined.entry(ws).or_insert(0) += cnt;
+                }
+                let new_ws = choose_station_workspace(&name, &group_layout, &areas, &combined);
+                let new_mon = group_layout.workspace_monitors.get(&new_ws).cloned();
+                *actual_counts.entry(new_ws).or_insert(0) += 1;
+                if let Some(e) = self.entries.get_mut(&name) {
+                    e.workspace = new_ws;
+                    e.monitor = new_mon.clone();
+                }
+                if let Some(win) = self.find_viewer_window(&name)
+                    && win.workspace.id != new_ws
+                {
+                    let _ = hypr::move_window_silent(&win.address, new_ws);
+                }
+                moved.push(json!({ "bench": name, "from": entry.workspace, "to": new_ws, "monitor": new_mon }));
+                registry_dirty = true;
+            }
+
+            // 3. Rebalance excess -> deficit within this Station (Station mode only).
+            if group_layout.mode == LayoutMode::Station {
+                loop {
+                    let deficit_ws = group_layout
+                        .workspaces
+                        .iter()
+                        .copied()
+                        .filter(|ws| {
+                            actual_counts.get(ws).copied().unwrap_or(0)
+                                < target_counts.get(ws).copied().unwrap_or(0)
+                        })
+                        .max_by_key(|ws| {
+                            let area = areas.get(ws).copied().unwrap_or(0);
+                            (area, std::cmp::Reverse(*ws))
+                        });
+                    let excess_ws = group_layout
+                        .workspaces
+                        .iter()
+                        .copied()
+                        .filter(|ws| {
+                            actual_counts.get(ws).copied().unwrap_or(0)
+                                > target_counts.get(ws).copied().unwrap_or(0)
+                        })
+                        .max_by_key(|ws| {
+                            let diff = actual_counts
+                                .get(ws)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(target_counts.get(ws).copied().unwrap_or(0));
+                            (diff, *ws)
+                        });
+
+                    let (Some(dst), Some(src)) = (deficit_ws, excess_ws) else {
+                        break;
+                    };
+
+                    // Pick a movable non-vault bench on `src` (prefer non-cofre).
+                    let candidate = names
+                        .iter()
+                        .filter(|n| n.as_str() != VAULT)
+                        .find(|n| {
+                            self.entries.get(*n).is_some_and(|e| {
+                                e.workspace == src && is_movable(&self.paths, e, n)
+                            })
+                        })
+                        .cloned();
+
+                    let Some(name) = candidate else {
+                        break;
+                    };
+
+                    if let Some(c) = actual_counts.get_mut(&src) {
+                        *c = c.saturating_sub(1);
+                    }
+                    *actual_counts.entry(dst).or_insert(0) += 1;
+                    let new_mon = group_layout.workspace_monitors.get(&dst).cloned();
+                    if let Some(e) = self.entries.get_mut(&name) {
+                        e.workspace = dst;
+                        e.monitor = new_mon.clone();
+                    }
+                    if let Some(win) = self.find_viewer_window(&name)
+                        && win.workspace.id != dst
+                    {
+                        let _ = hypr::move_window_silent(&win.address, dst);
+                    }
+                    moved.push(json!({ "bench": name, "from": src, "to": dst, "monitor": new_mon }));
+                    registry_dirty = true;
+                }
+            }
+
+            // 4. Sync monitor label and live window position for every entry in this Station.
+            for name in &names {
+                if let Some(e) = self.entries.get_mut(name) {
+                    let expected_mon = group_layout.workspace_monitors.get(&e.workspace).cloned();
+                    if e.monitor != expected_mon {
+                        e.monitor = expected_mon;
+                        registry_dirty = true;
+                    }
+                }
+                if let Some(e) = self.entries.get(name)
+                    && e.peeked_workspace.is_none()
+                    && let Some(win) = self.find_viewer_window(name)
+                    && win.workspace.id != e.workspace
+                {
+                    let _ = hypr::move_window_silent(&win.address, e.workspace);
+                }
             }
         }
 
-        let chosen = counts
-            .into_iter()
-            .min_by_key(|&(ws, cnt)| {
-                let area = self.monitor_areas.get(&ws).copied().unwrap_or(0);
-                (cnt, std::cmp::Reverse(area), ws)
-            })
-            .map(|(ws, _)| ws)
-            .unwrap_or(self.layout.vault_workspace);
-        (chosen, self.layout.workspace_monitors.get(&chosen).cloned())
+        if registry_dirty {
+            self.save_registry();
+            self.publish_bar();
+        }
+        if !moved.is_empty() {
+            // Let Hyprland finish re-tiling before fitting Xvnc viewports.
+            std::thread::sleep(Duration::from_millis(120));
+            self.fit_viewers_geometry();
+        }
+        json!({ "ok": true, "moved": moved })
     }
 
     fn save_registry(&self) {
@@ -197,11 +501,12 @@ impl Supervisor {
 
     fn ensure_viewer(&mut self, name: &str, reopen: bool) -> Result<Value> {
         let name = validate_name(name)?;
+        let bench_layout = self.layout_for_bench(&name);
         if let Some(child) = self.processes.get_mut(&name)
             && matches!(child.try_wait(), Ok(None))
             && let Some(e) = self.entries.get(&name)
             && e.viewer_pid.is_some()
-            && self.layout.contains(e.workspace)
+            && bench_layout.contains(e.workspace)
             && self.paths.bench_runtime(&name).join("control.sock").exists()
         {
             return self.entry_reply(&name);
@@ -224,7 +529,7 @@ impl Supervisor {
             self.publish_bar();
         }
         if let Some(e) = self.entries.get(&name)
-            && !self.layout.contains(e.workspace)
+            && !bench_layout.contains(e.workspace)
         {
             let (ws, mon) = self.pick_slot(&name);
             if let Some(entry) = self.entries.get_mut(&name) {
@@ -339,6 +644,12 @@ impl Supervisor {
                 return json!({ "ok": false, "error": e.to_string() });
             }
         };
+        let force_zero_scaling = hypr::xwayland_force_zero_scaling();
+        let monitor_scales: HashMap<i32, f64> = hypr::monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| (m.id, if m.scale.is_finite() && m.scale > 0.25 { m.scale } else { 1.0 }))
+            .collect();
         let mut to_resize: Vec<(String, u32, u32)> = Vec::new();
         for (name, entry) in &self.entries {
             let Some(pid) = entry.viewer_pid else {
@@ -353,7 +664,14 @@ impl Supervisor {
             if win.size[0] <= 0 || win.size[1] <= 0 {
                 continue;
             }
-            let (tw, th) = crate::config::clamp_viewport(win.size[0], win.size[1]);
+            let mon_scale = monitor_scales.get(&win.monitor).copied().unwrap_or(1.0);
+            let (tw, th) = viewer_target_viewport(
+                win.size[0],
+                win.size[1],
+                mon_scale,
+                win.xwayland,
+                force_zero_scaling,
+            );
             let live_cur = bench::current_geometry(&self.paths, name);
             if tw.abs_diff(live_cur.0) >= 8 || th.abs_diff(live_cur.1) >= 8 {
                 to_resize.push((name.clone(), tw, th));
@@ -593,6 +911,7 @@ impl Supervisor {
             self.applied_geometry.remove(&name);
             self.save_registry();
         }
+        self.rebalance_viewers();
         self.fit_viewers_geometry();
     }
 
@@ -639,11 +958,13 @@ impl Supervisor {
                 .get(name)
                 .map(|p| p.description.clone());
 
+            let bench_station = self.layout_for_bench(name).station;
             benches.insert(
                 name.clone(),
                 json!({
                     "workspace": entry.peeked_workspace.unwrap_or(entry.workspace),
                     "home_workspace": entry.workspace,
+                    "station": bench_station,
                     "monitor": entry.monitor,
                     "peeked": entry.peeked_workspace.is_some(),
                     "owner": owner,
@@ -774,6 +1095,10 @@ impl Supervisor {
                 Ok(json!({ "ok": true }))
             }
             "fit" => Ok(self.fit_viewers_geometry()),
+            "rebalance" => {
+                self.refresh_layout();
+                Ok(self.rebalance_viewers())
+            }
             "refresh" => {
                 self.refresh_layout();
                 self.scan_benches();

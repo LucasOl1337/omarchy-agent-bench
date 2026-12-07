@@ -46,9 +46,13 @@ pub struct HyprClient {
     #[serde(default)]
     pub workspace: WorkspaceRef,
     #[serde(default)]
+    pub monitor: i32,
+    #[serde(default)]
     pub size: [i32; 2],
     #[serde(default)]
     pub floating: bool,
+    #[serde(default)]
+    pub xwayland: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -340,13 +344,21 @@ pub async fn next_event(reader: &mut BufReader<AsyncUnixStream>) -> Result<Optio
     Ok(Some(parse_event_line(line.trim_end_matches(['\r', '\n']))))
 }
 
+/// Return whether Hyprland has `xwayland:force_zero_scaling` enabled.
+pub fn xwayland_force_zero_scaling() -> bool {
+    let Ok(opt_raw) = request("j/getoption xwayland:force_zero_scaling") else {
+        return false;
+    };
+    let Ok(opt) = serde_json::from_str::<serde_json::Value>(&opt_raw) else {
+        return false;
+    };
+    opt.get("int").and_then(|v| v.as_i64()).is_some_and(|i| i != 0)
+        || opt.get("bool").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 /// Query browser scale factor from Hyprland if xwayland:force_zero_scaling is enabled.
 pub fn browser_scale(agent_workspaces: &[i32]) -> Option<f64> {
-    let opt_raw = request("j/getoption xwayland:force_zero_scaling").ok()?;
-    let opt: serde_json::Value = serde_json::from_str(&opt_raw).ok()?;
-    if !opt.get("int").and_then(|v| v.as_i64()).is_some_and(|i| i != 0)
-        && !opt.get("bool").and_then(|v| v.as_bool()).unwrap_or(false)
-    {
+    if !xwayland_force_zero_scaling() {
         return Some(1.0);
     }
     let mons = monitors().ok()?;
