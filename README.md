@@ -27,6 +27,23 @@
 - **Reusable Named Profiles (`profiles`, `profile-save`, `profile-rm`)**: keep `cofre` as the shared vault, save reusable dedicated profiles on demand (e.g. `cofre-dr-gustavo`, `cofre-yt-x`), and auto-clean disposable `.efemero` profiles on `stop`.
 - **Multiplexed MCP + CUA + Seccomp + Heavy GPU Queue**: `agent-bench-mcp` integrates `cua-driver` with PID/cgroup v2 `NativeGuard` and a pure-Rust Linux x86_64 BPF seccomp filter blocking `ioctl(..., UI_DEV_CREATE)` (`EPERM`); `agent-bench fila` manages heavy 3D/video jobs with `CPUQuota`, VRAM checks, and `/run/user/UID/humano-jogando` game protection.
 
+### Per-bench Station and reserved monitor
+
+In `~/.config/agent-bench/config.toml`:
+
+```toml
+station = 9                              # default Station for benches
+always_open = ["dailywork-campanhas"]    # these benches never close Chromium for inactivity
+
+[bench_stations]
+dailywork-campanhas = 7                  # this bench lives on Station 7
+
+[station_monitors]
+7 = ["HDMI-A-1"]                         # on Station 7, benches only use these monitors, in order
+```
+
+With `[station_monitors]`, benches on that Station use only the listed monitors and fill the first before moving to the next (spilling only when the smallest tile would drop below 960×640). The rest of the Station stays free for apps and terminals. After editing: `systemctl --user restart agent-bench-views.service`.
+
 ## Repository layout
 
 ```text

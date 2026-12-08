@@ -405,7 +405,7 @@ fn station_9_takes_precedence_over_legacy_workspaces_file_and_honors_bench_overr
 
 #[test]
 fn area_proportional_distribution_fills_empty_monitors_then_balances_by_screen_area() {
-    use crate::views::ideal_station_counts;
+    use crate::views::{choose_station_workspace, ideal_station_counts};
     use std::collections::BTreeMap;
 
     let (root, paths) = temp_paths("station9-balance");
@@ -459,6 +459,37 @@ fn area_proportional_distribution_fills_empty_monitors_then_balances_by_screen_a
     let c_dw = ideal_station_counts(&["dailywork-campanhas".into()], &s7, &s7_areas, &s7_base);
     assert_eq!((c_dw[&19], c_dw[&20], c_dw[&21]), (0, 1, 0));
 
+    // `[station_monitors] 7 = ["DP-1", "HDMI-A-1"]`: only the side monitors, packed on DP-1 first.
+    let mut cfg = crate::config::BenchConfig::default();
+    cfg.station_monitors.insert(
+        "7".into(),
+        vec!["DP-1".into(), "HDMI-A-1".into(), "NOPE-9".into()],
+    );
+    let s7p = crate::config::apply_station_monitors(&cfg, s7.clone());
+    assert!(s7p.packed);
+    assert_eq!(s7p.workspaces, vec![20, 19]);
+    assert!(!s7p.contains(21));
+    // Terminals on both side monitors: the bench still lands on DP-1 (roomiest preferred tile).
+    let mut busy = BTreeMap::new();
+    busy.insert(19, 2);
+    busy.insert(20, 2);
+    busy.insert(21, 1);
+    assert_eq!(choose_station_workspace("dailywork-campanhas", &s7p, &s7_areas, &busy), 20);
+    // Three benches fit on DP-1 together; the fourth spills to HDMI-A-1, never to DP-3.
+    let four: Vec<String> = ["dailywork-a", "dailywork-b", "dailywork-c", "dailywork-d"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let c4 = ideal_station_counts(&four[..2], &s7p, &s7_areas, &BTreeMap::new());
+    assert_eq!((c4.get(&19).copied().unwrap_or(0), c4[&20]), (0, 2));
+    let c4 = ideal_station_counts(&four, &s7p, &s7_areas, &BTreeMap::new());
+    assert_eq!(c4.get(&21), None);
+    assert_eq!(c4[&20] + c4[&19], 4);
+    assert!(c4[&20] >= 2);
+    // A Station without preference keeps the balanced layout.
+    let s9 = crate::config::apply_station_monitors(&cfg, layout.clone());
+    assert!(!s9.packed);
+
     let _ = fs::remove_dir_all(root);
 }
 
@@ -473,4 +504,25 @@ fn viewer_target_viewport_scales_xwayland_physical_pixels_under_force_zero_scali
     // Native Wayland or force_zero_scaling=false -> logical pixels unchanged
     assert_eq!(viewer_target_viewport(1516, 822, 1.25, false, true), (1516, 822));
     assert_eq!(viewer_target_viewport(1516, 822, 1.25, true, false), (1516, 822));
+}
+
+#[test]
+fn config_toml_parses_station_monitors_and_always_open() {
+    let cfg: BenchConfig = toml::from_str(
+        r#"
+station = 9
+always_open = ["dailywork-campanhas"]
+
+[bench_stations]
+dailywork-campanhas = 7
+
+[station_monitors]
+7 = ["HDMI-A-1"]
+"#,
+    )
+    .expect("config.toml válido");
+    assert_eq!(cfg.station, Some(9));
+    assert_eq!(cfg.bench_stations["dailywork-campanhas"], 7);
+    assert_eq!(cfg.station_monitors["7"], vec!["HDMI-A-1".to_string()]);
+    assert_eq!(cfg.always_open, vec!["dailywork-campanhas".to_string()]);
 }

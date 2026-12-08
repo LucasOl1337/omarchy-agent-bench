@@ -27,6 +27,23 @@ A v2 substitui a pilha Python v1 por um **binário único multicall em Rust** (`
 - **Catálogo de perfis reutilizáveis**: `cofre` como padrão compartilhado + perfis dedicados salvos sob demanda (`agent-bench profile-save NOME "descrição" --tag ...`) + limpeza automática de perfis descartáveis (`.efemero`) no `stop`.
 - **MCP + CUA + Seccomp + Fila pesada de GPU**: `agent-bench-mcp` multiplexa `bench_*` e `cua-driver` com `NativeGuard` (PID/cgroup v2) e filtro BPF seccomp nativo em Rust bloqueando `UI_DEV_CREATE` (`EPERM`); `agent-bench fila` protege jogos humanos (`/run/user/UID/humano-jogando`) e VRAM livre.
 
+### Station por bancada e monitor reservado
+
+Em `~/.config/agent-bench/config.toml`:
+
+```toml
+station = 9                              # Station padrão das bancadas
+always_open = ["dailywork-campanhas"]    # Chromium dessas bancadas nunca fecha por ociosidade
+
+[bench_stations]
+dailywork-campanhas = 7                  # esta bancada vive na Station 7
+
+[station_monitors]
+7 = ["HDMI-A-1"]                         # na Station 7, bancadas só usam estes monitores, nesta ordem
+```
+
+Com `[station_monitors]`, as bancadas daquela Station ocupam só os monitores listados e enchem o primeiro antes de passar ao próximo (só transbordam quando a menor janela ficaria abaixo de 960×640). O resto da Station fica livre para apps e terminais. Mudou o arquivo: `systemctl --user restart agent-bench-views.service`.
+
 ## Estrutura do repositório
 
 ```text

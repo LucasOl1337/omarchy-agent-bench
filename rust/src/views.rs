@@ -1,8 +1,8 @@
 use crate::bench;
 use crate::config::{
-    BenchConfig, LayoutMode, Paths, VAULT, WorkspaceLayout, atomic_write_private,
-    ensure_private_dir, resolve_layout, resolve_layout_for_bench, unix_now, validate_name,
-    viewer_target_viewport,
+    BenchConfig, LayoutMode, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH, Paths, VAULT,
+    WorkspaceLayout, atomic_write_private, ensure_private_dir, resolve_layout,
+    resolve_layout_for_bench, unix_now, validate_name, viewer_target_viewport,
 };
 use crate::control::{
     ControlMode, FileLock, bench_rpc, last_activity, load_owner, mode_of,
@@ -60,6 +60,32 @@ pub fn choose_station_workspace(
 ) -> i32 {
     if bench_name == VAULT {
         return layout.vault_workspace;
+    }
+
+    if layout.mode == LayoutMode::Station && layout.packed {
+        // Fill monitors in the configured order: the first one whose smallest dwindle tile
+        // still holds a minimum viewport wins; otherwise the one with the roomiest tile.
+        let min_area = u64::from(MIN_VIEWPORT_WIDTH) * u64::from(MIN_VIEWPORT_HEIGHT);
+        let tile_after = |ws: &i32| {
+            let cnt = counts.get(ws).copied().unwrap_or(0);
+            dwindle_min_tile_area(monitor_areas.get(ws).copied().unwrap_or(0), cnt + 1)
+        };
+        if let Some(ws) = layout
+            .workspaces
+            .iter()
+            .find(|ws| tile_after(ws) >= min_area)
+        {
+            return *ws;
+        }
+        if let Some(ws) = layout
+            .workspaces
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, ws)| (tile_after(ws), std::cmp::Reverse(*i)))
+            .map(|(_, ws)| *ws)
+        {
+            return ws;
+        }
     }
 
     if layout.mode == LayoutMode::Station {

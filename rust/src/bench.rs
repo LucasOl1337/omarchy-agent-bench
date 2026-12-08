@@ -1783,7 +1783,7 @@ fn recent_sanitized_errors(paths: &Paths, name: &str, max: usize) -> Vec<Value> 
 }
 
 pub fn should_reap(paths: &Paths, cfg: &BenchConfig, name: &str) -> bool {
-    if name == VAULT {
+    if name == VAULT || cfg.always_open.iter().any(|n| n == name) {
         return false;
     }
     let rt = paths.bench_runtime(name);

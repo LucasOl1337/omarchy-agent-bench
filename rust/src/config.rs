@@ -31,6 +31,15 @@ pub struct BenchConfig {
     /// Per-bench Station overrides (e.g. `dailywork-campanhas = 7` so it lives on DailyWork's Station 7).
     #[serde(default)]
     pub bench_stations: BTreeMap<String, u32>,
+    /// Per-Station monitor preference, keyed by Station number (e.g. `7 = ["DP-1", "HDMI-A-1"]`).
+    /// Benches on that Station use only these monitors and pack into the first one that still
+    /// fits, spilling to the next only when the tile would drop below the minimum viewport.
+    #[serde(default)]
+    pub station_monitors: BTreeMap<String, Vec<String>>,
+    /// Benches whose Chromium never closes for inactivity, so their screen stays a fixed,
+    /// always-ready surface (e.g. `always_open = ["dailywork-campanhas"]`).
+    #[serde(default)]
+    pub always_open: Vec<String>,
     /// Preferred monitor name or description substring for the vault (`cofre`).
     /// Defaults to the widest landscape monitor (e.g. 3440x1440 ultrawide DP-3).
     pub vault_monitor: Option<String>,
@@ -53,6 +62,8 @@ impl Default for BenchConfig {
         Self {
             station: None,
             bench_stations: BTreeMap::new(),
+            station_monitors: BTreeMap::new(),
+            always_open: Vec::new(),
             vault_monitor: None,
             geometry: DEFAULT_GEOMETRY.to_string(),
             remote_resize: false,
@@ -199,6 +210,9 @@ pub struct WorkspaceLayout {
     pub workspace_monitors: BTreeMap<i32, String>,
     /// Preferred workspace ID for `cofre` (widest monitor in Station mode, or first slot).
     pub vault_workspace: i32,
+    /// Fill `workspaces` in order instead of balancing (set by `[station_monitors]`).
+    #[serde(default)]
+    pub packed: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -293,7 +307,44 @@ pub fn resolve_station_layout(
         workspaces,
         workspace_monitors,
         vault_workspace: vault_ws,
+        packed: false,
     }
+}
+
+/// Restrict a Station layout to the monitors listed in `[station_monitors]`, in that order.
+/// Unknown monitors are ignored; with none matching the layout stays untouched.
+pub fn apply_station_monitors(cfg: &BenchConfig, mut layout: WorkspaceLayout) -> WorkspaceLayout {
+    let Some(station) = layout.station else {
+        return layout;
+    };
+    let Some(wanted) = cfg.station_monitors.get(&station.to_string()) else {
+        return layout;
+    };
+    let ordered: Vec<i32> = wanted
+        .iter()
+        .filter_map(|mon| {
+            layout
+                .workspace_monitors
+                .iter()
+                .find(|(_, m)| m.eq_ignore_ascii_case(mon))
+                .map(|(&ws, _)| ws)
+        })
+        .fold(Vec::new(), |mut acc, ws| {
+            if !acc.contains(&ws) {
+                acc.push(ws);
+            }
+            acc
+        });
+    if ordered.is_empty() {
+        return layout;
+    }
+    layout.workspace_monitors.retain(|ws, _| ordered.contains(ws));
+    if !ordered.contains(&layout.vault_workspace) {
+        layout.vault_workspace = ordered[0];
+    }
+    layout.workspaces = ordered;
+    layout.packed = true;
+    layout
 }
 
 /// Resolve workspace layout from config, yakumy.station files, or legacy workspaces file.
@@ -312,6 +363,7 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
             workspaces: explicit.clone(),
             workspace_monitors: BTreeMap::new(),
             vault_workspace: explicit[0],
+            packed: false,
         };
     }
 
@@ -330,7 +382,15 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
 
     if cfg.station.is_some() || station_mode_active {
         let station_num = cfg.station.unwrap_or(DEFAULT_STATION).max(1);
-        return resolve_station_layout(paths, station_num, cfg.vault_monitor.as_deref(), live_monitors);
+        return apply_station_monitors(
+            cfg,
+            resolve_station_layout(
+                paths,
+                station_num,
+                cfg.vault_monitor.as_deref(),
+                live_monitors,
+            ),
+        );
     }
 
     // Legacy Omarchy 4.5 workspaces file (~/.config/agent-bench/workspaces) for non-Station hosts.
@@ -346,6 +406,7 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
             workspaces: ws.clone(),
             workspace_monitors: BTreeMap::new(),
             vault_workspace: ws[0],
+            packed: false,
         };
     }
 
@@ -355,6 +416,7 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
         workspaces: vec![6, 7, 8, 9, 10, 11],
         workspace_monitors: BTreeMap::new(),
         vault_workspace: 6,
+        packed: false,
     }
 }
 
@@ -369,11 +431,14 @@ pub fn resolve_layout_for_bench(
     if let Some(&override_station) = cfg.bench_stations.get(bench_name)
         && override_station >= 1
     {
-        return resolve_station_layout(
-            paths,
-            override_station,
-            cfg.vault_monitor.as_deref(),
-            live_monitors,
+        return apply_station_monitors(
+            cfg,
+            resolve_station_layout(
+                paths,
+                override_station,
+                cfg.vault_monitor.as_deref(),
+                live_monitors,
+            ),
         );
     }
     default_layout.clone()

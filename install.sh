@@ -33,7 +33,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -x "$bin_src" ]]; then
+# Default binary: always let cargo rebuild it (a no-op when up to date), so a stale
+# target/release from an older checkout is never installed over fresh sources.
+if [[ "$bin_src" == "$root/rust/target/release/agent-bench" || ! -x "$bin_src" ]]; then
   echo "Building release binary with cargo..."
   (cd "$root/rust" && cargo build --release)
   bin_src="$root/rust/target/release/agent-bench"
