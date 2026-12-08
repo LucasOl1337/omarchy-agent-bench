@@ -1110,6 +1110,15 @@ pub fn profile_owner_process(profile: &Path) -> Result<Option<(u32, Option<Strin
     if !proc_dir.exists() {
         return Ok(None); // Stale lock after reboot/crash; Chromium cleans it on launch.
     }
+    // A crashed Chromium may remain briefly as a zombie child. Its /proc entry
+    // still exists, but cmdline is empty; treat it like the stale lock above so
+    // Chromium can clean its own singleton files when the profile is reopened.
+    if let Ok(stat) = fs::read_to_string(proc_dir.join("stat"))
+        && let Some((_, fields)) = stat.rsplit_once(") ")
+        && fields.split_whitespace().next() == Some("Z")
+    {
+        return Ok(None);
+    }
     let cmd = fs::read(proc_dir.join("cmdline"))?;
     let first_arg = cmd
         .split(|&b| b == 0 || b == b' ')
