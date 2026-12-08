@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0 — 2026-12-08
+
+- Station per bench (`[bench_stations]`) and reserved monitors per Station (`[station_monitors]`): benches on that Station only use the listed monitors and pack into the first one before spilling to the next. Used to keep the DailyWork bench alone on the left monitor of Station 7.
+- `always_open`: listed benches never close Chromium for inactivity, so their screen stays a fixed surface.
+- Station layout: `cofre` on the widest monitor, other benches balanced by the smallest Hyprland dwindle tile, `agent-bench rebalance`, XWayland HiDPI fit.
+- Xvnc viewport follows the viewer window live (no gray margins) and 2–4 active missions tile side by side inside a bench; idle windows are minimized, not closed.
+- Dark standby page between missions, idle tab reuse on `open`, return to standby on `finish`; translate popup suppressed there.
+- Live agent cursor that works under Trusted Types, `fill-secret` that reads the password from `cofre` without ever printing it, faster CDP/CLI paths, `Type=notify` for the views service.
+- Fixes: a crashed Chromium left as a zombie no longer blocks reopening its profile; views sends READY before the first scan; missing `workspace.id` from exotic XWayland clients no longer breaks the client list; `close-here` works with Hyprland Lua; the heavy queue opens its first slot on iGPU laptops and asks for free VRAM only for the second.
+- `install.sh` always rebuilds the default release binary (no-op when fresh) instead of installing a stale `target/release`.
+
 ## Unreleased
 
 - `agent-bench fila`: up to 2 heavy slots (`AGENT_BENCH_VAGAS_PESADAS`), FIFO; the second slot only opens 150 s after the previous one and with 9000 MiB of free VRAM (`nvidia-smi`), and no slot opens while a human game is marked in `$XDG_RUNTIME_DIR/humano-jogando`. Two Unreal plus the human's game exhausted 16 GB on 2026-10-16. `status` now promotes the first waiter.
