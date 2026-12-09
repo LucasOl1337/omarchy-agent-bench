@@ -192,7 +192,10 @@ pub fn acquire_control(paths: &Paths, name: &str) -> Result<FileLock> {
         );
     }
     touch_activity(paths, name);
-    let _ = views_rpc(paths, "dock", name)?;
+    // Server without Hyprland (VPS station): there is no human desktop to dock the viewer into.
+    if crate::hypr::hypr_socket_dir().is_ok() {
+        let _ = views_rpc(paths, "dock", name)?;
+    }
     Ok(lock)
 }
 
