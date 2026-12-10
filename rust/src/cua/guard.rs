@@ -189,6 +189,7 @@ pub fn filter_cua_catalog(tools: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
+#[derive(Debug)]
 pub struct NativeGuard {
     pub bench: String,
     pub cgroup_root: String,
