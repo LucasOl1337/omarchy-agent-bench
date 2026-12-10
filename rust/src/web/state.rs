@@ -186,6 +186,15 @@ pub(crate) fn read_mission_header(path: &std::path::Path) -> Option<MissionHeade
     serde_json::from_slice::<MissionHeader>(&bytes).ok()
 }
 
+fn sort_checkpoints(checkpoints: &mut [PendingCheckpoint]) {
+    checkpoints.sort_by(|a, b| {
+        a.mission
+            .cmp(&b.mission)
+            .then_with(|| a.tab.cmp(&b.tab))
+            .then_with(|| a.at.total_cmp(&b.at))
+    });
+}
+
 /// Single-pass mission directory scan returning both active mission summaries and valid
 /// 24h pending checkpoints while skipping snapshot bodies.
 pub fn bench_mission_snapshot(
@@ -248,6 +257,7 @@ pub fn bench_mission_snapshot(
         }
     }
     summaries.sort_by(|a, b| a.mission.cmp(&b.mission));
+    sort_checkpoints(&mut checkpoints);
     (summaries, checkpoints)
 }
 
@@ -293,6 +303,7 @@ pub fn pending_checkpoints(paths: &Paths, bench_name: &str) -> Vec<PendingCheckp
             }
         }
     }
+    sort_checkpoints(&mut found);
     found
 }
 

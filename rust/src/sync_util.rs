@@ -1,13 +1,29 @@
+use std::io::Write;
 use std::sync::{Mutex, MutexGuard};
 
-/// Lock a [`Mutex`], recovering the inner guard if a previous holder panicked
+/// Lock a [`Mutex`], clearing poison and recovering the inner guard if a previous holder panicked
 /// instead of cascading the panic across the daemon or request loop.
-pub fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, label: &str) -> MutexGuard<'a, T> {
+/// Returns `(guard, was_poisoned)` so callers with cached state can invalidate it on recovery.
+pub fn lock_or_recover_with_flag<'a, T>(
+    mutex: &'a Mutex<T>,
+    label: &str,
+) -> (MutexGuard<'a, T>, bool) {
     match mutex.lock() {
-        Ok(guard) => guard,
+        Ok(guard) => (guard, false),
         Err(poisoned) => {
-            eprintln!("agent-bench: mutex '{label}' envenenado; recuperando estado");
-            poisoned.into_inner()
+            let _ = writeln!(
+                std::io::stderr(),
+                "agent-bench: mutex '{label}' envenenado; recuperando estado"
+            );
+            let guard = poisoned.into_inner();
+            mutex.clear_poison();
+            (guard, true)
         }
     }
+}
+
+/// Lock a [`Mutex`], clearing poison and recovering the inner guard if a previous holder panicked
+/// instead of cascading the panic across the daemon or request loop.
+pub fn lock_or_recover<'a, T>(mutex: &'a Mutex<T>, label: &str) -> MutexGuard<'a, T> {
+    lock_or_recover_with_flag(mutex, label).0
 }

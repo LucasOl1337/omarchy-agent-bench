@@ -584,6 +584,43 @@ fn mutex_lock_or_recover_allows_subsequent_mutations_after_recovery() {
     assert_eq!(*lock_or_recover(&shared, "test-mutate"), vec![1, 2, 3, 4]);
 }
 
+#[test]
+fn mutex_lock_or_recover_clears_poison_so_subsequent_locks_return_ok() {
+    use crate::sync_util::{lock_or_recover, lock_or_recover_with_flag};
+    use std::sync::{Arc, Mutex};
+
+    let shared = Arc::new(Mutex::new(10u32));
+    let killer = Arc::clone(&shared);
+    let handle = std::thread::spawn(move || {
+        let mut g = killer.lock().unwrap();
+        *g = 20;
+        panic!("poison once");
+    });
+    assert!(handle.join().is_err());
+    assert!(shared.is_poisoned());
+
+    // First recovery reports `recovered == true` and clears the poison bit
+    {
+        let (mut g, recovered) = lock_or_recover_with_flag(&shared, "test-clear-poison");
+        assert!(recovered);
+        assert_eq!(*g, 20);
+        *g = 30;
+    }
+    assert!(!shared.is_poisoned());
+
+    // Second raw lock MUST return Ok(_) rather than Err(PoisonError)
+    let raw_guard = shared.lock();
+    assert!(raw_guard.is_ok());
+    assert_eq!(*raw_guard.unwrap(), 30);
+
+    // Subsequent lock_or_recover_with_flag reports `recovered == false`
+    let (g2, recovered2) = lock_or_recover_with_flag(&shared, "test-clear-poison");
+    assert!(!recovered2);
+    assert_eq!(*g2, 30);
+    drop(g2);
+    assert_eq!(*lock_or_recover(&shared, "test-clear-poison"), 30);
+}
+
 // ============================================================================
 // 2. Auto-tiling, viewport clamping, and geometry math
 // ============================================================================
@@ -1153,6 +1190,105 @@ fn bench_mission_snapshot_matches_summaries_and_checkpoints_while_ignoring_corru
     // Public single-purpose wrappers return identical data
     assert_eq!(live_mission_summaries(&paths, "cofre").len(), summaries.len());
     assert_eq!(pending_checkpoints(&paths, "cofre").len(), cps.len());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn bench_mission_snapshot_sorts_checkpoints_deterministically_by_mission_tab_at() {
+    use crate::web::state::{
+        CheckpointData, MissionState, PendingCheckpoint, TabRecord, bench_mission_snapshot,
+        pending_checkpoints,
+    };
+
+    let (root, paths) = temp_paths("mission-cp-sort");
+    let dir = paths.bench_state("cofre").join("web-missions");
+    fs::create_dir_all(&dir).unwrap();
+    let now = crate::config::unix_now();
+
+    // Write mission files in reverse alphabetical order with unsorted preserved_checkpoints
+    let mut z_state = MissionState {
+        last_updated: now,
+        preserved_checkpoints: vec![
+            PendingCheckpoint {
+                mission: "zebra".into(),
+                tab: "T2".into(),
+                reason: "later".into(),
+                next_step: "step2".into(),
+                at: now - 10.0,
+            },
+            PendingCheckpoint {
+                mission: "zebra".into(),
+                tab: "T2".into(),
+                reason: "earlier".into(),
+                next_step: "step1".into(),
+                at: now - 50.0,
+            },
+        ],
+        ..Default::default()
+    };
+    z_state.tabs.insert(
+        "T1".into(),
+        TabRecord {
+            checkpoint: Some(CheckpointData {
+                reason: "z-tab1".into(),
+                next_step: "go".into(),
+                at: now - 20.0,
+            }),
+            ..Default::default()
+        },
+    );
+    fs::write(dir.join("zebra.json"), serde_json::to_vec(&z_state).unwrap()).unwrap();
+
+    let mut a_state = MissionState {
+        last_updated: now,
+        preserved_checkpoints: vec![PendingCheckpoint {
+            mission: "alpha".into(),
+            tab: "T9".into(),
+            reason: "a-t9".into(),
+            next_step: "go".into(),
+            at: now - 30.0,
+        }],
+        ..Default::default()
+    };
+    a_state.tabs.insert(
+        "T1".into(),
+        TabRecord {
+            checkpoint: Some(CheckpointData {
+                reason: "a-t1".into(),
+                next_step: "go".into(),
+                at: now - 5.0,
+            }),
+            ..Default::default()
+        },
+    );
+    fs::write(dir.join("alpha.json"), serde_json::to_vec(&a_state).unwrap()).unwrap();
+
+    let (summaries, cps) = bench_mission_snapshot(&paths, "cofre");
+    let summary_names: Vec<&str> = summaries.iter().map(|s| s.mission.as_str()).collect();
+    assert_eq!(summary_names, vec!["alpha", "zebra"]);
+
+    let keys: Vec<(&str, &str, &str)> = cps
+        .iter()
+        .map(|c| (c.mission.as_str(), c.tab.as_str(), c.reason.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("alpha", "T1", "a-t1"),
+            ("alpha", "T9", "a-t9"),
+            ("zebra", "T1", "z-tab1"),
+            ("zebra", "T2", "earlier"),
+            ("zebra", "T2", "later"),
+        ]
+    );
+
+    let standalone = pending_checkpoints(&paths, "cofre");
+    let standalone_keys: Vec<(&str, &str, &str)> = standalone
+        .iter()
+        .map(|c| (c.mission.as_str(), c.tab.as_str(), c.reason.as_str()))
+        .collect();
+    assert_eq!(standalone_keys, keys);
 
     let _ = fs::remove_dir_all(root);
 }

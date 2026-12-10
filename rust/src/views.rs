@@ -10,7 +10,7 @@ use crate::control::{
 use crate::fila;
 use crate::hypr::{self, HyprEvent};
 use crate::profiles::{ProfileCatalog, gc_sessions};
-use crate::sync_util::lock_or_recover;
+use crate::sync_util::lock_or_recover_with_flag;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -1173,6 +1173,14 @@ impl Supervisor {
     }
 }
 
+fn lock_supervisor(mutex: &Mutex<Supervisor>) -> MutexGuard<'_, Supervisor> {
+    let (mut guard, recovered) = lock_or_recover_with_flag(mutex, "supervisor");
+    if recovered {
+        guard.last_bar_json.clear();
+    }
+    guard
+}
+
 /// Run the event-driven views supervisor (`agent-bench-views.service`):
 /// - Listens to Hyprland `.socket2.sock` for real-time workspace/focus events (0% idle CPU!)
 /// - Serves Unix socket `views.sock`
@@ -1190,7 +1198,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     notify_systemd_ready();
     let sup_init = Arc::clone(&sup);
     tokio::task::spawn_blocking(move || {
-        let mut s = lock_or_recover(&sup_init, "supervisor");
+        let mut s = lock_supervisor(&sup_init);
         s.scan_benches();
         s.publish_bar();
     });
@@ -1204,15 +1212,14 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                     while let Ok(Some(ev)) = hypr::next_event(&mut reader).await {
                         match ev {
                             HyprEvent::ActiveWindowV2 { address } => {
-                                lock_or_recover(&sup_hypr, "supervisor")
-                                    .on_active_window_changed(&address);
+                                lock_supervisor(&sup_hypr).on_active_window_changed(&address);
                             }
                             HyprEvent::Workspace { .. }
                             | HyprEvent::FocusedMon { .. }
                             | HyprEvent::OpenWindow { .. }
                             | HyprEvent::CloseWindow { .. }
                             | HyprEvent::MoveWindowV2 { .. } => {
-                                let mut s = lock_or_recover(&sup_hypr, "supervisor");
+                                let mut s = lock_supervisor(&sup_hypr);
                                 s.check_departed();
                                 s.fit_viewers_geometry();
                                 s.publish_bar();
@@ -1244,16 +1251,16 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
             _ = sigint.recv() => break,
             _ = departed_tick.tick() => {
                 // O(1) fast check: touches Hyprland ONLY if a bench actually has human-control/coop!
-                lock_or_recover(&sup, "supervisor").check_departed();
+                lock_supervisor(&sup).check_departed();
             }
             _ = scan_tick.tick() => {
-                let mut s = lock_or_recover(&sup, "supervisor");
+                let mut s = lock_supervisor(&sup);
                 s.scan_benches();
                 s.publish_bar();
             }
             _ = reap_tick.tick() => {
                 let (paths_c, cfg_c) = {
-                    let s = lock_or_recover(&sup, "supervisor");
+                    let s = lock_supervisor(&sup);
                     (s.paths.clone(), s.cfg.clone())
                 };
                 let stopped = bench::reap_idle(&paths_c, &cfg_c);
@@ -1261,7 +1268,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                     eprintln!("agent-bench-views reap: {}", stopped.join(","));
                 }
                 let _ = fila::promote(&paths_c, &cfg_c);
-                let mut s = lock_or_recover(&sup, "supervisor");
+                let mut s = lock_supervisor(&sup);
                 if s.last_gc.elapsed() >= Duration::from_secs(3600) {
                     let _ = gc_sessions(&paths_c, crate::config::DEFAULT_GC_DAYS, true, true);
                     s.last_gc = Instant::now();
@@ -1280,7 +1287,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                         return;
                     }
                     let reply = match serde_json::from_str::<Value>(&line) {
-                        Ok(req) => lock_or_recover(&sup_c, "supervisor").handle_rpc(req),
+                        Ok(req) => lock_supervisor(&sup_c).handle_rpc(req),
                         Err(e) => json!({ "error": format!("JSON inválido: {e}") }),
                     };
                     let mut bytes = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec());
@@ -1324,5 +1331,77 @@ fn notify_systemd_ready() {
         } else {
             let _ = dgram.send_to(b"READY=1\n", sock);
         }
+    }
+}
+
+#[cfg(test)]
+mod supervisor_poison_tests {
+    use super::*;
+
+    #[test]
+    fn lock_supervisor_clears_last_bar_json_and_unpoisons_on_recovery() {
+        let root = std::env::temp_dir().join(format!(
+            "oab-sup-poison-{}-{}",
+            std::process::id(),
+            unix_now() as u64
+        ));
+        let paths = Paths {
+            runtime_dir: root.join("rt"),
+            state_dir: root.join("st"),
+            config_dir: root.join("cfg"),
+            sessions_dir: root.join("sessions"),
+            openbox_xml: root.join("openbox.xml"),
+            hypr_lua: root.join("agent-bench.lua"),
+            home: root.clone(),
+        };
+        let cfg = BenchConfig::default();
+        let sup = Supervisor {
+            paths,
+            cfg,
+            layout: WorkspaceLayout {
+                station: None,
+                workspaces: vec![26],
+                workspace_monitors: BTreeMap::new(),
+                mode: LayoutMode::Classic,
+                vault_workspace: 26,
+                packed: false,
+            },
+            live_monitors: Vec::new(),
+            monitor_logical_areas: HashMap::new(),
+            entries: BTreeMap::new(),
+            processes: HashMap::new(),
+            retry_at: HashMap::new(),
+            departed_since: HashMap::new(),
+            applied_geometry: HashMap::new(),
+            last_bar_json: String::from("{\"cached\":1}"),
+            last_gc: Instant::now(),
+        };
+        let shared = Arc::new(Mutex::new(sup));
+
+        // Normal lock preserves cached fingerprint
+        {
+            let g = lock_supervisor(&shared);
+            assert_eq!(g.last_bar_json, "{\"cached\":1}");
+        }
+
+        // Poison the supervisor mutex
+        let killer = Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            let mut g = killer.lock().unwrap();
+            g.last_bar_json = String::from("{\"updated_before_panic\":true}");
+            panic!("simulated supervisor panic");
+        });
+        assert!(handle.join().is_err());
+        assert!(shared.is_poisoned());
+
+        // Recovery clears `last_bar_json` and clears poison
+        {
+            let g = lock_supervisor(&shared);
+            assert!(g.last_bar_json.is_empty());
+        }
+        assert!(!shared.is_poisoned());
+        assert!(shared.lock().is_ok());
+
+        let _ = fs::remove_dir_all(root);
     }
 }
