@@ -265,13 +265,22 @@ pub fn resolve_station_layout(
     live_monitors: &[(String, u32, u32, String)],
 ) -> WorkspaceLayout {
     let xdg_config = paths.config_dir.parent().unwrap_or(&paths.home);
-    let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
     let station_cfg_path = xdg_config.join("omarchy/station/config.json");
-    let station_map_path = xdg_state.join("omarchy/station/workspace-map.json");
-
     let station_cfg: Option<StationConfigFile> = fs::read_to_string(&station_cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
+    resolve_station_layout_with_cfg(paths, station_num, vault_monitor, live_monitors, station_cfg)
+}
+
+fn resolve_station_layout_with_cfg(
+    paths: &Paths,
+    station_num: u32,
+    vault_monitor: Option<&str>,
+    live_monitors: &[(String, u32, u32, String)],
+    station_cfg: Option<StationConfigFile>,
+) -> WorkspaceLayout {
+    let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
+    let station_map_path = xdg_state.join("omarchy/station/workspace-map.json");
 
     let station_num = station_num.max(1);
     let outputs: Vec<String> = fs::read_to_string(&station_map_path)
@@ -384,11 +393,12 @@ pub fn resolve_layout(paths: &Paths, cfg: &BenchConfig, live_monitors: &[(String
         let station_num = cfg.station.unwrap_or(DEFAULT_STATION).max(1);
         return apply_station_monitors(
             cfg,
-            resolve_station_layout(
+            resolve_station_layout_with_cfg(
                 paths,
                 station_num,
                 cfg.vault_monitor.as_deref(),
                 live_monitors,
+                station_cfg,
             ),
         );
     }
@@ -464,10 +474,10 @@ fn pick_vault_workspace(
     // Prefer widest live monitor (ultrawide 3440x1440 wins automatically!)
     let mut best: Option<(u32, i32)> = None;
     for (&ws, mon) in ws_monitors {
-        if let Some((_, w, _, _)) = live_monitors.iter().find(|m| m.0 == *mon) {
-            if best.is_none_or(|(bw, _)| *w > bw) {
-                best = Some((*w, ws));
-            }
+        if let Some((_, w, _, _)) = live_monitors.iter().find(|m| m.0 == *mon)
+            && best.is_none_or(|(bw, _)| *w > bw)
+        {
+            best = Some((*w, ws));
         }
     }
     if let Some((_, ws)) = best {
