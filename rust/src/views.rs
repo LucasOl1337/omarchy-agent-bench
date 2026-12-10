@@ -10,6 +10,7 @@ use crate::control::{
 use crate::fila;
 use crate::hypr::{self, HyprEvent};
 use crate::profiles::{ProfileCatalog, gc_sessions};
+use crate::sync_util::lock_or_recover;
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -600,7 +601,11 @@ impl Supervisor {
                 .get("viewer_socket")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow!("bancada sem viewer_socket"))?;
-            let target_ws = self.entries[&name].workspace;
+            let target_ws = self
+                .entries
+                .get(&name)
+                .map(|e| e.workspace)
+                .ok_or_else(|| anyhow!("Bancada {name} não registrada"))?;
             // Register silent workspace + no_initial_focus rule BEFORE spawning so the viewer is
             // born inside the agent Station and never flashes on the human's active workspace!
             let _ = hypr::register_viewer_rule(&name, &Self::viewer_title(&name), target_ws);
@@ -739,10 +744,14 @@ impl Supervisor {
             return self.entry_reply(name);
         }
         let reply = self.ensure_viewer(name, true)?;
-        let target_ws = self.entries[name].workspace;
+        let (target_ws, is_peeked) = self
+            .entries
+            .get(name)
+            .map(|e| (e.workspace, e.peeked_workspace.is_some()))
+            .ok_or_else(|| anyhow!("Bancada {name} não registrada"))?;
         if let Some(win) = self.find_viewer_window(name)
             && win.workspace.id != target_ws
-            && self.entries[name].peeked_workspace.is_none()
+            && !is_peeked
         {
             let _ = hypr::move_window_silent(&win.address, target_ws);
         }
@@ -860,9 +869,10 @@ impl Supervisor {
         };
         let now = Instant::now();
         for name in active_human {
-            let ws = self.entries[&name]
-                .peeked_workspace
-                .unwrap_or(self.entries[&name].workspace);
+            let Some(entry) = self.entries.get(&name) else {
+                continue;
+            };
+            let ws = entry.peeked_workspace.unwrap_or(entry.workspace);
             if visible.contains(&ws) {
                 self.departed_since.remove(&name);
                 continue;
@@ -880,14 +890,19 @@ impl Supervisor {
     fn toggle_peek(&mut self, name: &str) -> Result<Value> {
         let name = validate_name(name)?;
         self.ensure_viewer(&name, true)?;
-        let already_peeked = self.entries[&name].peeked_workspace.is_some();
+        let (already_peeked, home_ws) = self
+            .entries
+            .get(&name)
+            .map(|e| (e.peeked_workspace.is_some(), e.workspace))
+            .ok_or_else(|| anyhow!("Bancada {name} não registrada"))?;
         let win = self
             .find_viewer_window(&name)
             .ok_or_else(|| anyhow!("Viewer da bancada {name} não encontrado"))?;
         if already_peeked {
-            let home_ws = self.entries[&name].workspace;
             hypr::move_window_silent(&win.address, home_ws)?;
-            self.entries.get_mut(&name).unwrap().peeked_workspace = None;
+            if let Some(entry) = self.entries.get_mut(&name) {
+                entry.peeked_workspace = None;
+            }
             self.save_registry();
             self.publish_bar();
             Ok(json!({ "name": name, "peeked": false, "workspace": home_ws }))
@@ -896,7 +911,9 @@ impl Supervisor {
                 .ok_or_else(|| anyhow!("Workspace focado indisponível"))?;
             hypr::move_window_silent(&win.address, current_ws)?;
             let _ = hypr::focus_window(&win.address);
-            self.entries.get_mut(&name).unwrap().peeked_workspace = Some(current_ws);
+            if let Some(entry) = self.entries.get_mut(&name) {
+                entry.peeked_workspace = Some(current_ws);
+            }
             self.save_registry();
             let _ = self.set_human_mode(&name, ControlMode::Coop);
             Ok(json!({ "name": name, "peeked": true, "workspace": current_ws }))
@@ -1163,7 +1180,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     notify_systemd_ready();
     let sup_init = Arc::clone(&sup);
     tokio::task::spawn_blocking(move || {
-        let mut s = sup_init.lock().unwrap();
+        let mut s = lock_or_recover(&sup_init, "supervisor");
         s.scan_benches();
         s.publish_bar();
     });
@@ -1177,14 +1194,15 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                     while let Ok(Some(ev)) = hypr::next_event(&mut reader).await {
                         match ev {
                             HyprEvent::ActiveWindowV2 { address } => {
-                                sup_hypr.lock().unwrap().on_active_window_changed(&address);
+                                lock_or_recover(&sup_hypr, "supervisor")
+                                    .on_active_window_changed(&address);
                             }
                             HyprEvent::Workspace { .. }
                             | HyprEvent::FocusedMon { .. }
                             | HyprEvent::OpenWindow { .. }
                             | HyprEvent::CloseWindow { .. }
                             | HyprEvent::MoveWindowV2 { .. } => {
-                                let mut s = sup_hypr.lock().unwrap();
+                                let mut s = lock_or_recover(&sup_hypr, "supervisor");
                                 s.check_departed();
                                 s.fit_viewers_geometry();
                                 s.publish_bar();
@@ -1216,16 +1234,16 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
             _ = sigint.recv() => break,
             _ = departed_tick.tick() => {
                 // O(1) fast check: touches Hyprland ONLY if a bench actually has human-control/coop!
-                sup.lock().unwrap().check_departed();
+                lock_or_recover(&sup, "supervisor").check_departed();
             }
             _ = scan_tick.tick() => {
-                let mut s = sup.lock().unwrap();
+                let mut s = lock_or_recover(&sup, "supervisor");
                 s.scan_benches();
                 s.publish_bar();
             }
             _ = reap_tick.tick() => {
                 let (paths_c, cfg_c) = {
-                    let s = sup.lock().unwrap();
+                    let s = lock_or_recover(&sup, "supervisor");
                     (s.paths.clone(), s.cfg.clone())
                 };
                 let stopped = bench::reap_idle(&paths_c, &cfg_c);
@@ -1233,7 +1251,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                     eprintln!("agent-bench-views reap: {}", stopped.join(","));
                 }
                 let _ = fila::promote(&paths_c, &cfg_c);
-                let mut s = sup.lock().unwrap();
+                let mut s = lock_or_recover(&sup, "supervisor");
                 if s.last_gc.elapsed() >= Duration::from_secs(3600) {
                     let _ = gc_sessions(&paths_c, crate::config::DEFAULT_GC_DAYS, true, true);
                     s.last_gc = Instant::now();
@@ -1252,7 +1270,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                         return;
                     }
                     let reply = match serde_json::from_str::<Value>(&line) {
-                        Ok(req) => sup_c.lock().unwrap().handle_rpc(req),
+                        Ok(req) => lock_or_recover(&sup_c, "supervisor").handle_rpc(req),
                         Err(e) => json!({ "error": format!("JSON inválido: {e}") }),
                     };
                     let mut bytes = serde_json::to_vec(&reply).unwrap_or_else(|_| b"{}".to_vec());

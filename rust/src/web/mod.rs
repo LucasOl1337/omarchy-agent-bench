@@ -940,6 +940,21 @@ struct BatchCache {
     tab_url: Option<String>,
 }
 
+impl BatchCache {
+    fn reusable(&self, needs_target_scan: bool, requested_tab: Option<&str>) -> Option<(String, String, Option<String>)> {
+        if needs_target_scan {
+            return None;
+        }
+        let tab = self.tab.as_deref()?;
+        let sid = self.sid.as_deref()?;
+        if requested_tab.is_none() || requested_tab == Some(tab) {
+            Some((tab.to_string(), sid.to_string(), self.tab_url.clone()))
+        } else {
+            None
+        }
+    }
+}
+
 /// Execute multiple web actions on ONE warm CDP WebSocket connection in a single turn!
 /// Reuses the attached CDP target session across consecutive same-tab steps.
 async fn execute_batch(
@@ -1027,21 +1042,12 @@ async fn execute_single(
         "tabs" | "hygiene" | "finish" | "open" | "close" | "popups" | "adopt" | "frames"
     );
     let requested_tab = args.get("tab").and_then(|v| v.as_str());
-    let can_reuse_session = !needs_target_scan
-        && batch_cache.as_ref().is_some_and(|c| {
-            c.sid.is_some()
-                && c.tab.is_some()
-                && (requested_tab.is_none() || requested_tab == c.tab.as_deref())
-        });
+    let cached_session = batch_cache
+        .as_deref()
+        .and_then(|c| c.reusable(needs_target_scan, requested_tab));
 
-    let (tab, mut sid, tab_url, live_all) = if can_reuse_session {
-        let c = batch_cache.as_ref().unwrap();
-        (
-            c.tab.clone().unwrap(),
-            c.sid.clone().unwrap(),
-            c.tab_url.clone(),
-            HashMap::new(),
-        )
+    let (tab, mut sid, tab_url, live_all) = if let Some((tab, sid, tab_url)) = cached_session {
+        (tab, sid, tab_url, HashMap::new())
     } else {
         if let Some(c) = batch_cache.as_deref_mut()
             && needs_target_scan

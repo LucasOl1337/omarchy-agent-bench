@@ -348,28 +348,29 @@ pub fn entrar(
                 capacity_block(st, cfg, now)
             };
 
-            if block.is_none() {
-                st.espera.retain(|e| e.bench != bench);
-                let vaga = Vaga {
-                    bench: bench.clone(),
-                    motivo: motivo.to_string(),
-                    desde: now,
-                    renovado: now,
-                    automatico: false,
-                };
-                if let Err(err) = apply_cpu_quota(&bench, true, cfg) {
-                    return Err(err);
+            let blk = match block {
+                None => {
+                    st.espera.retain(|e| e.bench != bench);
+                    let vaga = Vaga {
+                        bench: bench.clone(),
+                        motivo: motivo.to_string(),
+                        desde: now,
+                        renovado: now,
+                        automatico: false,
+                    };
+                    apply_cpu_quota(&bench, true, cfg)?;
+                    st.vagas.push(vaga.clone());
+                    return Ok(Ok(serde_json::json!({
+                        "status": "com vaga",
+                        "bench": vaga.bench,
+                        "motivo": vaga.motivo,
+                        "desde": vaga.desde,
+                        "renovado": vaga.renovado,
+                        "expira_em_s": TTL_SECS,
+                    })));
                 }
-                st.vagas.push(vaga.clone());
-                return Ok(Ok(serde_json::json!({
-                    "status": "com vaga",
-                    "bench": vaga.bench,
-                    "motivo": vaga.motivo,
-                    "desde": vaga.desde,
-                    "renovado": vaga.renovado,
-                    "expira_em_s": TTL_SECS,
-                })));
-            }
+                Some(blk) => blk,
+            };
 
             if let Some(item) = st.espera.iter_mut().find(|e| e.bench == bench) {
                 item.visto = now;
@@ -402,7 +403,7 @@ pub fn entrar(
                     }
                 ));
             }
-            Ok(Err((pos, block.unwrap(), holders.join(", "))))
+            Ok(Err((pos, blk, holders.join(", "))))
         })?;
 
         match attempt {

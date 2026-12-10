@@ -7,6 +7,7 @@ mod gpu;
 mod human;
 mod hypr;
 mod profiles;
+mod sync_util;
 mod views;
 mod web;
 
@@ -249,6 +250,14 @@ enum Cmd {
 
 fn print_json(val: &Value) {
     println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
+}
+
+pub(crate) fn resolve_here_target<'a>(here: bool, target: Option<&'a str>) -> &'a str {
+    if here {
+        "--here"
+    } else {
+        target.unwrap_or("--here")
+    }
 }
 
 #[tokio::main]
@@ -531,7 +540,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             Ok(0)
         }
         Cmd::ToggleControl { target } => {
-            let t = if here || target.is_none() { "--here" } else { target.as_deref().unwrap() };
+            let t = resolve_here_target(here, target.as_deref());
             print_json(&human::toggle_control(paths, t)?);
             Ok(0)
         }
@@ -541,17 +550,17 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             Ok(0)
         }
         Cmd::Collaborate { target } => {
-            let t = if here || target.is_none() { "--here" } else { target.as_deref().unwrap() };
+            let t = resolve_here_target(here, target.as_deref());
             print_json(&views_rpc(paths, "collaborate", t)?);
             Ok(0)
         }
         Cmd::Coop { target } => {
-            let t = if here || target.is_none() { "--here" } else { target.as_deref().unwrap() };
+            let t = resolve_here_target(here, target.as_deref());
             print_json(&views_rpc(paths, "coop", t)?);
             Ok(0)
         }
         Cmd::Resume { target } => {
-            let t = if here || target.is_none() { "--here" } else { target.as_deref().unwrap() };
+            let t = resolve_here_target(here, target.as_deref());
             print_json(&views_rpc(paths, "resume", t)?);
             Ok(0)
         }

@@ -10,6 +10,7 @@ use crate::fila;
 use crate::gpu::{NVIDIA_ENV_KEYS, chromium_gpu_env, detect_integrated_gpu};
 use crate::hypr;
 use crate::profiles::{ProfileCatalog, provide_bench_profile};
+use crate::sync_util::lock_or_recover;
 use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -457,7 +458,7 @@ async fn process_serve_req(
     log_path: Arc<PathBuf>,
 ) -> Value {
     let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    let bench_name = shared.lock().unwrap().name.clone();
+    let bench_name = lock_or_recover(&shared, "serve_state").name.clone();
     if action != "status" && action != "ping" {
         touch_activity(&paths, &bench_name);
     }
@@ -480,10 +481,11 @@ async fn process_serve_req(
                     .split_whitespace()
                     .collect();
                 if parts.len() == 2 {
-                    shared.lock().unwrap().geometry = format!("{}x{}", parts[0], parts[1]);
+                    lock_or_recover(&shared, "serve_state").geometry =
+                        format!("{}x{}", parts[0], parts[1]);
                 }
             }
-            let st = shared.lock().unwrap();
+            let st = lock_or_recover(&shared, "serve_state");
             let (mode, _) = mode_of(&paths, &st.name);
             let owner = load_owner(&paths, &st.name).map(|o| o.owner);
             json!({
@@ -551,13 +553,13 @@ async fn process_serve_req(
 
             match res {
                 Ok(Ok(())) => {
-                    let mut st = shared.lock().unwrap();
+                    let mut st = lock_or_recover(&shared, "serve_state");
                     st.human_input_enabled = enabled;
                     st.human_input_confirmed = true;
                     json!({ "human_input": enabled })
                 }
                 Ok(Err(e)) => {
-                    shared.lock().unwrap().human_input_confirmed = false;
+                    lock_or_recover(&shared, "serve_state").human_input_confirmed = false;
                     json!({ "error": e.to_string() })
                 }
                 Err(e) => json!({ "error": e.to_string() }),
@@ -569,19 +571,19 @@ async fn process_serve_req(
             let req_h = req.get("height").and_then(|v| v.as_i64()).unwrap_or(1000) as i32;
             let (tw, th) = crate::config::clamp_viewport(req_w, req_h);
             let target_geom = format!("{tw}x{th}");
-            {
-                let st = shared.lock().unwrap();
+            let disp = {
+                let st = lock_or_recover(&shared, "serve_state");
                 if st.geometry == target_geom {
                     return json!({ "ok": true, "geometry": target_geom, "changed": false });
                 }
-            }
-            let disp = shared.lock().unwrap().display.clone();
+                st.display.clone()
+            };
             let auth = paths.bench_runtime(&bench_name).join("Xauthority");
             let res = tokio::task::spawn_blocking(move || apply_xvnc_randr_resize(&disp, &auth, tw, th))
                 .await;
             match res {
                 Ok(Ok(())) => {
-                    shared.lock().unwrap().geometry = target_geom.clone();
+                    lock_or_recover(&shared, "serve_state").geometry = target_geom.clone();
                     update_session_geometry(&paths, &bench_name, &target_geom);
                     json!({ "ok": true, "geometry": target_geom, "changed": true })
                 }
@@ -671,11 +673,15 @@ async fn process_serve_req(
             if argv.is_empty() {
                 return json!({ "error": "argv inválido" });
             }
-            let cwd = req
-                .get("cwd")
-                .and_then(|v| v.as_str())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| shared.lock().unwrap().state_dir.clone());
+            let (cwd, display) = {
+                let st = lock_or_recover(&shared, "serve_state");
+                let cwd = req
+                    .get("cwd")
+                    .and_then(|v| v.as_str())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| st.state_dir.clone());
+                (cwd, st.display.clone())
+            };
             let extra_env: BTreeMap<String, String> = req
                 .get("env")
                 .and_then(|v| v.as_object())
@@ -685,17 +691,16 @@ async fn process_serve_req(
                         .collect()
                 })
                 .unwrap_or_default();
-            let display = shared.lock().unwrap().display.clone();
             let log_f = OpenOptions::new().create(true).append(true).open(&*log_path);
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..]).current_dir(&cwd).stdin(Stdio::null());
             for (k, v) in extra_env {
                 cmd.env(k, v);
             }
-            if let Ok(lf) = log_f {
-                if let Ok(lf2) = lf.try_clone() {
-                    cmd.stdout(Stdio::from(lf)).stderr(Stdio::from(lf2));
-                }
+            if let Ok(lf) = log_f
+                && let Ok(lf2) = lf.try_clone()
+            {
+                cmd.stdout(Stdio::from(lf)).stderr(Stdio::from(lf2));
             }
             match cmd.spawn() {
                 Ok(child) => json!({
@@ -724,7 +729,7 @@ async fn process_serve_req(
                 .get("cwd")
                 .and_then(|v| v.as_str())
                 .map(PathBuf::from)
-                .unwrap_or_else(|| shared.lock().unwrap().state_dir.clone());
+                .unwrap_or_else(|| lock_or_recover(&shared, "serve_state").state_dir.clone());
             let timeout = req
                 .get("timeout")
                 .and_then(|v| v.as_f64())
@@ -1482,10 +1487,11 @@ pub fn open_browser(
         bail!("{}", snap.error.unwrap_or_else(|| "browser bloqueado".into()));
     }
     let port = cdp_port_from_info(info)?;
-    if snap.status != "conectado" && snap.pid.is_some() {
-        if publish_endpoint(&st, port).unwrap_or(false) {
-            snap = browser_snapshot(paths, name);
-        }
+    if snap.status != "conectado"
+        && snap.pid.is_some()
+        && publish_endpoint(&st, port).unwrap_or(false)
+    {
+        snap = browser_snapshot(paths, name);
     }
     if snap.status != "conectado" {
         let mut catalog = ProfileCatalog::load(paths);

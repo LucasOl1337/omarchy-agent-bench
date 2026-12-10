@@ -497,7 +497,9 @@ pub async fn run_mcp_server(paths: &Paths, cfg: &BenchConfig, tools_filter: Opti
                             let proc = CuaDriverProc::spawn(paths, &bench_name).await?;
                             cua_pool.insert(bench_name.clone(), proc);
                         }
-                        let driver = cua_pool.get_mut(&bench_name).unwrap();
+                        let driver = cua_pool.get_mut(&bench_name).ok_or_else(|| {
+                            anyhow!("cua_driver_missing: processo indisponível para {bench_name}")
+                        })?;
                         let exp_id = fwd["id"].clone();
                         match driver.send_and_recv(&fwd, &exp_id, Duration::from_secs(60)).await {
                             Ok(rep) => {
