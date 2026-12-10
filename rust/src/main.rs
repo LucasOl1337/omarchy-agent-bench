@@ -252,7 +252,7 @@ fn print_json(val: &Value) {
     println!("{}", serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".into()));
 }
 
-pub(crate) fn resolve_here_target<'a>(here: bool, target: Option<&'a str>) -> &'a str {
+pub(crate) fn resolve_here_target(here: bool, target: Option<&str>) -> &str {
     if here {
         "--here"
     } else {

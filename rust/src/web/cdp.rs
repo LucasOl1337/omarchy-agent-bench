@@ -7,6 +7,46 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message,
 };
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum CdpFrameOutcome {
+    /// Non-matching event, malformed JSON, or response for another request id.
+    Ignore,
+    /// Matched response containing either the `result` payload or a protocol error.
+    Matched(Result<Value, String>),
+}
+
+/// Pure CDP JSON frame decoder for a given request `expected_id`.
+/// Moves `result` out of the parsed object without cloning large AX trees or PNG payloads.
+pub(crate) fn parse_cdp_response(text: &str, expected_id: u64) -> CdpFrameOutcome {
+    let Ok(mut val) = serde_json::from_str::<Value>(text) else {
+        return CdpFrameOutcome::Ignore;
+    };
+    if val.get("id").and_then(|v| v.as_u64()) != Some(expected_id) {
+        return CdpFrameOutcome::Ignore;
+    }
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        return CdpFrameOutcome::Matched(Err(format!("cdp_error: {msg}")));
+    }
+    let result = val
+        .as_object_mut()
+        .and_then(|o| o.remove("result"))
+        .unwrap_or_else(|| json!({}));
+    CdpFrameOutcome::Matched(Ok(result))
+}
+
+/// Validate that a CDP WebSocket URL strictly targets `ws://127.0.0.1`.
+pub(crate) fn validate_cdp_ws_url(ws_url: &str) -> Result<()> {
+    let parsed = url::Url::parse(ws_url)?;
+    if parsed.scheme() != "ws" || parsed.host_str() != Some("127.0.0.1") {
+        bail!("endpoint_invalid: permitido apenas ws://127.0.0.1");
+    }
+    Ok(())
+}
+
 pub struct CdpClient {
     ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
     seq: u64,
@@ -14,10 +54,7 @@ pub struct CdpClient {
 
 impl CdpClient {
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let parsed = url::Url::parse(ws_url)?;
-        if parsed.scheme() != "ws" || parsed.host_str() != Some("127.0.0.1") {
-            bail!("endpoint_invalid: permitido apenas ws://127.0.0.1");
-        }
+        validate_cdp_ws_url(ws_url)?;
         let (ws, _) = tokio::time::timeout(
             Duration::from_secs(10),
             connect_async_with_config(ws_url, None, true),
@@ -74,20 +111,11 @@ impl CdpClient {
                 Message::Close(_) => bail!("cdp_closed: navegador fechou conexão CDP"),
                 _ => continue,
             };
-            let Ok(val) = serde_json::from_str::<Value>(&text) else {
-                continue;
-            };
-            if val.get("id").and_then(|v| v.as_u64()) != Some(id) {
-                continue;
+            match parse_cdp_response(&text, id) {
+                CdpFrameOutcome::Ignore => continue,
+                CdpFrameOutcome::Matched(Ok(result)) => return Ok(result),
+                CdpFrameOutcome::Matched(Err(err_msg)) => bail!("{err_msg}"),
             }
-            if let Some(err) = val.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                bail!("cdp_error: {msg}");
-            }
-            return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
         }
     }
 
