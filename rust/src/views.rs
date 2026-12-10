@@ -15,6 +15,7 @@ use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Command, Stdio};
@@ -157,11 +158,14 @@ pub fn ideal_station_counts(
     viewer_targets
 }
 
+type LiveMonitor = (String, u32, u32, String);
+type MonitorSnapshot = (Vec<LiveMonitor>, HashMap<String, u64>);
+
 struct Supervisor {
     paths: Paths,
     cfg: BenchConfig,
     layout: WorkspaceLayout,
-    live_monitors: Vec<(String, u32, u32, String)>,
+    live_monitors: Vec<LiveMonitor>,
     monitor_logical_areas: HashMap<String, u64>,
     entries: BTreeMap<String, ViewEntry>,
     processes: HashMap<String, Child>,
@@ -173,7 +177,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn snapshot_live_monitors() -> (Vec<(String, u32, u32, String)>, HashMap<String, u64>) {
+    fn snapshot_live_monitors() -> MonitorSnapshot {
         let mons = hypr::monitors().unwrap_or_default();
         let mut live = Vec::with_capacity(mons.len());
         let mut logical_areas = HashMap::with_capacity(mons.len());
@@ -360,7 +364,7 @@ impl Supervisor {
                     e.workspace = new_ws;
                     e.monitor = new_mon.clone();
                 }
-                if let Some(win) = self.find_viewer_window(VAULT)
+                if let Some(win) = Self::find_viewer_in_clients(&self.entries, &all_clients, VAULT)
                     && win.workspace.id != new_ws
                 {
                     let _ = hypr::move_window_silent(&win.address, new_ws);
@@ -388,7 +392,7 @@ impl Supervisor {
                     e.workspace = new_ws;
                     e.monitor = new_mon.clone();
                 }
-                if let Some(win) = self.find_viewer_window(&name)
+                if let Some(win) = Self::find_viewer_in_clients(&self.entries, &all_clients, &name)
                     && win.workspace.id != new_ws
                 {
                     let _ = hypr::move_window_silent(&win.address, new_ws);
@@ -457,7 +461,7 @@ impl Supervisor {
                         e.workspace = dst;
                         e.monitor = new_mon.clone();
                     }
-                    if let Some(win) = self.find_viewer_window(&name)
+                    if let Some(win) = Self::find_viewer_in_clients(&self.entries, &all_clients, &name)
                         && win.workspace.id != dst
                     {
                         let _ = hypr::move_window_silent(&win.address, dst);
@@ -478,7 +482,7 @@ impl Supervisor {
                 }
                 if let Some(e) = self.entries.get(name)
                     && e.peeked_workspace.is_none()
-                    && let Some(win) = self.find_viewer_window(name)
+                    && let Some(win) = Self::find_viewer_in_clients(&self.entries, &all_clients, name)
                     && win.workspace.id != e.workspace
                 {
                     let _ = hypr::move_window_silent(&win.address, e.workspace);
@@ -502,9 +506,9 @@ impl Supervisor {
         if let Ok(json_bytes) = serde_json::to_vec_pretty(&self.entries) {
             let _ = atomic_write_private(&self.paths.views_json(), &json_bytes);
         }
-        let mut tsv = String::new();
+        let mut tsv = String::with_capacity(self.entries.len() * 24);
         for (name, e) in &self.entries {
-            tsv.push_str(&format!("{name}\t{}\n", e.workspace));
+            let _ = writeln!(tsv, "{name}\t{}", e.workspace);
         }
         let _ = atomic_write_private(&self.paths.view_workspaces_tsv(), tsv.as_bytes());
     }
@@ -513,13 +517,22 @@ impl Supervisor {
         format!("Bancada dos agentes — {name} - TigerVNC")
     }
 
-    fn find_viewer_window(&self, name: &str) -> Option<hypr::HyprClient> {
-        let entry = self.entries.get(name)?;
+    fn find_viewer_in_clients<'a>(
+        entries: &BTreeMap<String, ViewEntry>,
+        clients: &'a [hypr::HyprClient],
+        name: &str,
+    ) -> Option<&'a hypr::HyprClient> {
+        let entry = entries.get(name)?;
         let pid = entry.viewer_pid? as i32;
         let expected_title = Self::viewer_title(name);
-        hypr::clients().ok()?.into_iter().find(|c| {
-            c.pid == pid && c.class == "Vncviewer" && c.title == expected_title
-        })
+        clients
+            .iter()
+            .find(|c| c.pid == pid && c.class == "Vncviewer" && c.title == expected_title)
+    }
+
+    fn find_viewer_window(&self, name: &str) -> Option<hypr::HyprClient> {
+        let clients = hypr::clients().ok()?;
+        Self::find_viewer_in_clients(&self.entries, &clients, name).cloned()
     }
 
     fn live_bench(&self, name: &str) -> Result<Value> {
@@ -962,6 +975,7 @@ impl Supervisor {
     fn publish_bar(&mut self) {
         let now = unix_now();
         let catalog = ProfileCatalog::load(&self.paths);
+        let fila_state = fila::load_snapshot(&self.paths);
         let mut benches = BTreeMap::new();
         let mut total_missions = 0usize;
 
@@ -981,9 +995,8 @@ impl Supervisor {
             } else {
                 "descartavel"
             };
-            let missions = crate::web::live_mission_summaries(&self.paths, name);
+            let (missions, pending_list) = crate::web::bench_mission_snapshot(&self.paths, name);
             total_missions += missions.len();
-            let pending_list = crate::web::pending_checkpoints(&self.paths, name);
             let pending = pending_list.first().map(|p| {
                 json!({
                     "count": pending_list.len(),
@@ -994,7 +1007,7 @@ impl Supervisor {
             let waiting = if mode == ControlMode::Humano {
                 Some("humano pausou o agente".to_string())
             } else {
-                fila::waiting_reason_for(&self.paths, &self.cfg, name)
+                fila::waiting_reason_from_state(&fila_state, &self.cfg, name, now)
             };
             let profile_desc = catalog
                 .profiles
@@ -1026,8 +1039,8 @@ impl Supervisor {
             );
         }
 
-        let payload = json!({
-            "updated": now,
+        // Fingerprint without `updated` first to avoid cloning the entire payload or writing when unchanged.
+        let mut payload = json!({
             "engine": "rust",
             "station": self.layout.station,
             "workspaces": self.layout.workspaces,
@@ -1037,14 +1050,11 @@ impl Supervisor {
             "benches": benches,
             "saved_profiles": catalog.search(None),
         });
-
-        // Compare without `updated` timestamp to avoid disk churn when nothing changed.
-        let mut fingerprint = payload.clone();
-        if let Some(obj) = fingerprint.as_object_mut() {
-            obj.remove("updated");
-        }
-        let fp_str = serde_json::to_string(&fingerprint).unwrap_or_default();
+        let fp_str = serde_json::to_string(&payload).unwrap_or_default();
         if fp_str != self.last_bar_json {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("updated".into(), json!(now));
+            }
             if let Ok(bytes) = serde_json::to_vec(&payload) {
                 let _ = atomic_write_private(&self.paths.bar_json(), &bytes);
             }

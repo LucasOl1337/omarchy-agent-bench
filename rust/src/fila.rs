@@ -277,22 +277,42 @@ pub fn is_heavy_active(paths: &Paths, bench: &str) -> bool {
             .any(|e| e.bench == bench && now - e.visto <= ESPERA_TTL_SECS)
 }
 
-/// Returns human-readable waiting reason for `bar.json` if this bench is queued in `fila`.
-pub fn waiting_reason_for(paths: &Paths, cfg: &BenchConfig, bench: &str) -> Option<String> {
-    let now = unix_now();
-    let st = load_state(paths);
+pub(crate) fn load_snapshot(paths: &Paths) -> FilaState {
+    load_state(paths)
+}
+
+/// Returns human-readable waiting reason from a pre-loaded `FilaState` snapshot
+/// (avoids re-reading `fila.json` once per bench during `publish_bar`).
+pub(crate) fn waiting_reason_from_state(
+    st: &FilaState,
+    cfg: &BenchConfig,
+    bench: &str,
+    now: f64,
+) -> Option<String> {
     let pos = st
         .espera
         .iter()
         .position(|e| e.bench == bench && now - e.visto <= ESPERA_TTL_SECS)?;
     let games = human_games();
     if !games.is_empty() {
-        return Some(format!("fila #{}: humano jogando {}", pos + 1, games.join(", ")));
+        return Some(format!(
+            "fila #{}: humano jogando {}",
+            pos + 1,
+            games.join(", ")
+        ));
     }
-    if let Some(block) = capacity_block(&st, cfg, now) {
+    if let Some(block) = capacity_block(st, cfg, now) {
         return Some(format!("fila #{}: {}", pos + 1, block.texto));
     }
     Some(format!("fila #{}: aguardando vaga pesada", pos + 1))
+}
+
+/// Returns human-readable waiting reason for `bar.json` if this bench is queued in `fila`.
+#[allow(dead_code)]
+pub fn waiting_reason_for(paths: &Paths, cfg: &BenchConfig, bench: &str) -> Option<String> {
+    let now = unix_now();
+    let st = load_state(paths);
+    waiting_reason_from_state(&st, cfg, bench, now)
 }
 
 pub fn entrar(

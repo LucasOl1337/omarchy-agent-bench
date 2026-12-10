@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Reusable named browser profile entry (never stores secrets or cookies — only metadata).
@@ -96,8 +96,15 @@ impl ProfileCatalog {
     }
 
     pub fn save(&self, paths: &Paths) -> Result<()> {
-        let mut out = self.clone();
-        out.version = 1;
+        #[derive(Serialize)]
+        struct CatalogRef<'a> {
+            version: u32,
+            profiles: &'a BTreeMap<String, ProfileEntry>,
+        }
+        let out = CatalogRef {
+            version: 1,
+            profiles: &self.profiles,
+        };
         let data = serde_json::to_vec_pretty(&out)?;
         atomic_write_private(&paths.profiles_json(), &data)
     }
@@ -360,9 +367,9 @@ pub fn gc_sessions(paths: &Paths, days: u64, apply: bool, ephemeral_only: bool) 
     }
 }
 
-fn dir_size(path: &PathBuf) -> u64 {
+fn dir_size(path: &Path) -> u64 {
     let mut total = 0u64;
-    let mut stack = vec![path.clone()];
+    let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;

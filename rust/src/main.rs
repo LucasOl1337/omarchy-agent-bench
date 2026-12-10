@@ -18,7 +18,7 @@ use crate::config::{DEFAULT_GC_DAYS, Paths, VAULT, normalize_name, validate_name
 use crate::control::{acquire_control, bench_rpc, views_rpc};
 use crate::profiles::{ProfileCatalog, gc_sessions};
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use std::env;
 use std::io::Read;
@@ -27,15 +27,124 @@ use std::time::Instant;
 
 #[derive(Parser)]
 #[command(name = "agent-bench", version = bench::ENGINE_VERSION, about = "Omarchy Agent Bench v2 (Rust)")]
-struct Cli {
+pub(crate) struct Cli {
     #[arg(long, global = true)]
-    here: bool,
+    pub(crate) here: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    pub(crate) cmd: Cmd,
+}
+
+#[derive(Args)]
+pub(crate) struct WebArgs {
+    #[arg(long)]
+    pub(crate) bench: String,
+    #[arg(long)]
+    pub(crate) mission: String,
+    pub(crate) action: String,
+    #[arg(long)]
+    pub(crate) tab: Option<String>,
+    #[arg(long)]
+    pub(crate) url: Option<String>,
+    #[arg(long)]
+    pub(crate) r#ref: Option<String>,
+    #[arg(long)]
+    pub(crate) mark: Option<String>,
+    #[arg(long)]
+    pub(crate) marks: bool,
+    #[arg(long)]
+    pub(crate) text: Option<String>,
+    #[arg(long)]
+    pub(crate) key: Option<String>,
+    #[arg(long)]
+    pub(crate) query: Option<String>,
+    #[arg(long)]
+    pub(crate) since: Option<String>,
+    #[arg(long)]
+    pub(crate) snapshot: Option<String>,
+    #[arg(long)]
+    pub(crate) frame: Option<String>,
+    #[arg(long)]
+    pub(crate) popup: Option<String>,
+    #[arg(long)]
+    pub(crate) output: Option<String>,
+    #[arg(long)]
+    pub(crate) reason: Option<String>,
+    #[arg(long)]
+    pub(crate) next_step: Option<String>,
+    #[arg(long = "keep-tab")]
+    pub(crate) keep_tabs: Vec<String>,
+    #[arg(long = "file")]
+    pub(crate) files: Vec<String>,
+    #[arg(long)]
+    pub(crate) steps_json: Option<String>,
+    #[arg(long)]
+    pub(crate) timeout_ms: Option<u64>,
+    #[arg(long)]
+    pub(crate) offset: Option<u64>,
+    #[arg(long)]
+    pub(crate) limit: Option<u64>,
+    #[arg(long)]
+    pub(crate) x: Option<f64>,
+    #[arg(long)]
+    pub(crate) y: Option<f64>,
+    #[arg(long)]
+    pub(crate) dx: Option<f64>,
+    #[arg(long)]
+    pub(crate) dy: Option<f64>,
+    #[arg(long)]
+    pub(crate) vault_item: Option<String>,
+    #[arg(long)]
+    pub(crate) vault_profile: Option<String>,
+    #[arg(long)]
+    pub(crate) origin: Option<String>,
+    #[arg(long)]
+    pub(crate) field: Option<String>,
+}
+
+impl WebArgs {
+    pub(crate) fn into_json_map(self) -> Result<serde_json::Map<String, Value>> {
+        let mut map = serde_json::Map::new();
+        map.insert("bench".into(), json!(self.bench));
+        map.insert("mission".into(), json!(self.mission));
+        map.insert("action".into(), json!(self.action));
+        if let Some(v) = self.tab { map.insert("tab".into(), json!(v)); }
+        if let Some(v) = self.url { map.insert("url".into(), json!(v)); }
+        if let Some(v) = self.r#ref { map.insert("ref".into(), json!(v)); }
+        if let Some(v) = self.mark { map.insert("mark".into(), json!(v)); }
+        if self.marks { map.insert("marks".into(), json!(true)); }
+        if let Some(v) = self.text { map.insert("text".into(), json!(v)); }
+        if let Some(v) = self.key { map.insert("key".into(), json!(v)); }
+        if let Some(v) = self.query { map.insert("query".into(), json!(v)); }
+        if let Some(v) = self.since { map.insert("since".into(), json!(v)); }
+        if let Some(v) = self.snapshot { map.insert("snapshot".into(), json!(v)); }
+        if let Some(v) = self.frame { map.insert("frame".into(), json!(v)); }
+        if let Some(v) = self.popup { map.insert("popup".into(), json!(v)); }
+        if let Some(v) = self.output { map.insert("output".into(), json!(v)); }
+        if let Some(v) = self.reason { map.insert("reason".into(), json!(v)); }
+        if let Some(v) = self.next_step { map.insert("next_step".into(), json!(v)); }
+        if !self.keep_tabs.is_empty() { map.insert("keep_tabs".into(), json!(self.keep_tabs)); }
+        if !self.files.is_empty() { map.insert("files".into(), json!(self.files)); }
+        if let Some(s) = self.steps_json {
+            let parsed: Value = serde_json::from_str(&s)?;
+            map.insert("steps".into(), parsed);
+        }
+        if let Some(v) = self.timeout_ms { map.insert("timeout_ms".into(), json!(v)); }
+        if let Some(v) = self.offset { map.insert("offset".into(), json!(v)); }
+        if let Some(v) = self.limit { map.insert("limit".into(), json!(v)); }
+        if let Some(v) = self.x { map.insert("x".into(), json!(v)); }
+        if let Some(v) = self.y { map.insert("y".into(), json!(v)); }
+        if let Some(v) = self.dx { map.insert("dx".into(), json!(v)); }
+        if let Some(v) = self.dy { map.insert("dy".into(), json!(v)); }
+        if let Some(v) = self.vault_item { map.insert("vault_item".into(), json!(v)); }
+        if let Some(v) = self.vault_profile { map.insert("vault_profile".into(), json!(v)); }
+        if let Some(v) = self.origin { map.insert("origin".into(), json!(v)); }
+        if let Some(v) = self.field { map.insert("field".into(), json!(v)); }
+        Ok(map)
+    }
 }
 
 #[derive(Subcommand)]
-enum Cmd {
+pub(crate) enum Cmd {
     /// Start or ensure a bench (with viewer in Station)
     Ensure {
         #[arg(default_value = VAULT)]
@@ -168,71 +277,7 @@ enum Cmd {
         tools: Option<Vec<String>>,
     },
     /// Semantic browser control (`agent-bench-web`)
-    Web {
-        #[arg(long)]
-        bench: String,
-        #[arg(long)]
-        mission: String,
-        action: String,
-        #[arg(long)]
-        tab: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        #[arg(long)]
-        r#ref: Option<String>,
-        #[arg(long)]
-        mark: Option<String>,
-        #[arg(long)]
-        marks: bool,
-        #[arg(long)]
-        text: Option<String>,
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long)]
-        query: Option<String>,
-        #[arg(long)]
-        since: Option<String>,
-        #[arg(long)]
-        snapshot: Option<String>,
-        #[arg(long)]
-        frame: Option<String>,
-        #[arg(long)]
-        popup: Option<String>,
-        #[arg(long)]
-        output: Option<String>,
-        #[arg(long)]
-        reason: Option<String>,
-        #[arg(long)]
-        next_step: Option<String>,
-        #[arg(long = "keep-tab")]
-        keep_tabs: Vec<String>,
-        #[arg(long = "file")]
-        files: Vec<String>,
-        #[arg(long)]
-        steps_json: Option<String>,
-        #[arg(long)]
-        timeout_ms: Option<u64>,
-        #[arg(long)]
-        offset: Option<u64>,
-        #[arg(long)]
-        limit: Option<u64>,
-        #[arg(long)]
-        x: Option<f64>,
-        #[arg(long)]
-        y: Option<f64>,
-        #[arg(long)]
-        dx: Option<f64>,
-        #[arg(long)]
-        dy: Option<f64>,
-        #[arg(long)]
-        vault_item: Option<String>,
-        #[arg(long)]
-        vault_profile: Option<String>,
-        #[arg(long)]
-        origin: Option<String>,
-        #[arg(long)]
-        field: Option<String>,
-    },
+    Web(Box<WebArgs>),
     /// Show installed engine version, GPU target, and Station layout
     Versao,
     #[command(name = "_boot", hide = true)]
@@ -260,6 +305,27 @@ pub(crate) fn resolve_here_target(here: bool, target: Option<&str>) -> &str {
     }
 }
 
+pub(crate) fn rewrite_multicall_argv(raw_args: Vec<String>) -> Vec<String> {
+    let bin_name = raw_args
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("agent-bench");
+    match bin_name {
+        "agent-bench-web" => {
+            let mut v = vec!["agent-bench".to_string(), "web".to_string()];
+            v.extend(raw_args.into_iter().skip(1));
+            v
+        }
+        "agent-bench-mcp" => {
+            let mut v = vec!["agent-bench".to_string(), "mcp".to_string()];
+            v.extend(raw_args.into_iter().skip(1));
+            v
+        }
+        _ => raw_args,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let paths = Paths::discover();
@@ -272,27 +338,15 @@ async fn main() {
         .and_then(|s| Path::new(s).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("agent-bench");
+    if bin_name == "fila-promotor" {
+        if let Err(e) = run_fila_promotor(&paths, &cfg).await {
+            eprintln!("fila-promotor: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
-    let adjusted_args: Vec<String> = match bin_name {
-        "agent-bench-web" => {
-            let mut v = vec!["agent-bench".to_string(), "web".to_string()];
-            v.extend(raw_args.into_iter().skip(1));
-            v
-        }
-        "agent-bench-mcp" => {
-            let mut v = vec!["agent-bench".to_string(), "mcp".to_string()];
-            v.extend(raw_args.into_iter().skip(1));
-            v
-        }
-        "fila-promotor" => {
-            if let Err(e) = run_fila_promotor(&paths, &cfg).await {
-                eprintln!("fila-promotor: {e}");
-                std::process::exit(1);
-            }
-            return;
-        }
-        _ => raw_args,
-    };
+    let adjusted_args = rewrite_multicall_argv(raw_args);
 
     let cli = Cli::parse_from(adjusted_args);
     let here_flag = cli.here;
@@ -625,77 +679,9 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
                 other => bail!("Subcomando fila desconhecido: {other}"),
             }
         }
-        Cmd::Web {
-            bench,
-            mission,
-            action,
-            tab,
-            url,
-            r#ref,
-            mark,
-            marks,
-            text,
-            key,
-            query,
-            since,
-            snapshot,
-            frame,
-            popup,
-            output,
-            reason,
-            next_step,
-            keep_tabs,
-            files,
-            steps_json,
-            timeout_ms,
-            offset,
-            limit,
-            x,
-            y,
-            dx,
-            dy,
-            vault_item,
-            vault_profile,
-            origin,
-            field,
-        } => {
+        Cmd::Web(web_args) => {
             let started = Instant::now();
-            let mut map = serde_json::Map::new();
-            map.insert("bench".into(), json!(bench));
-            map.insert("mission".into(), json!(mission));
-            map.insert("action".into(), json!(action));
-            if let Some(v) = tab { map.insert("tab".into(), json!(v)); }
-            if let Some(v) = url { map.insert("url".into(), json!(v)); }
-            if let Some(v) = r#ref { map.insert("ref".into(), json!(v)); }
-            if let Some(v) = mark { map.insert("mark".into(), json!(v)); }
-            if marks { map.insert("marks".into(), json!(true)); }
-            if let Some(v) = text { map.insert("text".into(), json!(v)); }
-            if let Some(v) = key { map.insert("key".into(), json!(v)); }
-            if let Some(v) = query { map.insert("query".into(), json!(v)); }
-            if let Some(v) = since { map.insert("since".into(), json!(v)); }
-            if let Some(v) = snapshot { map.insert("snapshot".into(), json!(v)); }
-            if let Some(v) = frame { map.insert("frame".into(), json!(v)); }
-            if let Some(v) = popup { map.insert("popup".into(), json!(v)); }
-            if let Some(v) = output { map.insert("output".into(), json!(v)); }
-            if let Some(v) = reason { map.insert("reason".into(), json!(v)); }
-            if let Some(v) = next_step { map.insert("next_step".into(), json!(v)); }
-            if !keep_tabs.is_empty() { map.insert("keep_tabs".into(), json!(keep_tabs)); }
-            if !files.is_empty() { map.insert("files".into(), json!(files)); }
-            if let Some(s) = steps_json {
-                let parsed: Value = serde_json::from_str(&s)?;
-                map.insert("steps".into(), parsed);
-            }
-            if let Some(v) = timeout_ms { map.insert("timeout_ms".into(), json!(v)); }
-            if let Some(v) = offset { map.insert("offset".into(), json!(v)); }
-            if let Some(v) = limit { map.insert("limit".into(), json!(v)); }
-            if let Some(v) = x { map.insert("x".into(), json!(v)); }
-            if let Some(v) = y { map.insert("y".into(), json!(v)); }
-            if let Some(v) = dx { map.insert("dx".into(), json!(v)); }
-            if let Some(v) = dy { map.insert("dy".into(), json!(v)); }
-            if let Some(v) = vault_item { map.insert("vault_item".into(), json!(v)); }
-            if let Some(v) = vault_profile { map.insert("vault_profile".into(), json!(v)); }
-            if let Some(v) = origin { map.insert("origin".into(), json!(v)); }
-            if let Some(v) = field { map.insert("field".into(), json!(v)); }
+            let map = web_args.into_json_map()?;
 
             match web::run(paths, Value::Object(map)).await {
                 Ok(mut val) => {

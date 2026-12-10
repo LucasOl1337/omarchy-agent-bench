@@ -159,16 +159,48 @@ pub(crate) fn reconcile_browser_restart(
     }
 }
 
-/// Summarize active missions for `bar.json` and `agent-bench list` (privacy-safe: NO URLs or titles).
-pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSummary> {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct MissionHeader {
+    #[serde(default)]
+    pub(crate) browser: String,
+    #[serde(default)]
+    pub(crate) tabs: BTreeMap<String, TabHeader>,
+    #[serde(default)]
+    pub(crate) preserved_checkpoints: Vec<PendingCheckpoint>,
+    #[serde(default)]
+    pub(crate) last_action: Option<String>,
+    #[serde(default)]
+    pub(crate) last_updated: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct TabHeader {
+    #[serde(default)]
+    pub(crate) checkpoint: Option<CheckpointData>,
+}
+
+/// Parse only the lightweight mission header from a mission JSON file, letting `serde_json`
+/// skip large stored AX snapshots/refs in-place without allocating them.
+pub(crate) fn read_mission_header(path: &std::path::Path) -> Option<MissionHeader> {
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice::<MissionHeader>(&bytes).ok()
+}
+
+/// Single-pass mission directory scan returning both active mission summaries and valid
+/// 24h pending checkpoints while skipping snapshot bodies.
+pub fn bench_mission_snapshot(
+    paths: &Paths,
+    bench_name: &str,
+) -> (Vec<MissionSummary>, Vec<PendingCheckpoint>) {
     let dir = paths.bench_state(bench_name).join("web-missions");
     let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let snap = bench::browser_snapshot(paths, bench_name);
     let current_browser = snap.ws_url.unwrap_or_default();
     let now = unix_now();
-    let mut out = Vec::new();
+    let mut summaries = Vec::new();
+    let mut checkpoints = Vec::new();
 
     for entry in rd.flatten() {
         let p = entry.path();
@@ -178,24 +210,36 @@ pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSum
         let Some(mission) = p.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(text) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(st) = serde_json::from_str::<MissionState>(&text) else {
+        let Some(st) = read_mission_header(&p) else {
             continue;
         };
         let has_live_tabs =
             !current_browser.is_empty() && st.browser == current_browser && !st.tabs.is_empty();
-        let has_pending = st.tabs.values().any(|t| {
-            t.checkpoint
-                .as_ref()
-                .is_some_and(|c| now - c.at <= PENDING_TTL_SECS)
-        }) || st
-            .preserved_checkpoints
-            .iter()
-            .any(|c| now - c.at <= PENDING_TTL_SECS);
+        let mut has_pending = false;
+
+        for (tab, rec) in &st.tabs {
+            if let Some(cp) = &rec.checkpoint
+                && now - cp.at <= PENDING_TTL_SECS
+            {
+                has_pending = true;
+                checkpoints.push(PendingCheckpoint {
+                    mission: mission.to_string(),
+                    tab: tab.clone(),
+                    reason: cp.reason.clone(),
+                    next_step: cp.next_step.clone(),
+                    at: cp.at,
+                });
+            }
+        }
+        for cp in &st.preserved_checkpoints {
+            if now - cp.at <= PENDING_TTL_SECS {
+                has_pending = true;
+                checkpoints.push(cp.clone());
+            }
+        }
+
         if has_live_tabs || has_pending {
-            out.push(MissionSummary {
+            summaries.push(MissionSummary {
                 mission: mission.to_string(),
                 tabs: if has_live_tabs { st.tabs.len() } else { 0 },
                 has_pending,
@@ -203,8 +247,13 @@ pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSum
             });
         }
     }
-    out.sort_by(|a, b| a.mission.cmp(&b.mission));
-    out
+    summaries.sort_by(|a, b| a.mission.cmp(&b.mission));
+    (summaries, checkpoints)
+}
+
+/// Summarize active missions for `bar.json` and `agent-bench list` (privacy-safe: NO URLs or titles).
+pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSummary> {
+    bench_mission_snapshot(paths, bench_name).0
 }
 
 pub fn pending_checkpoints(paths: &Paths, bench_name: &str) -> Vec<PendingCheckpoint> {
@@ -222,11 +271,7 @@ pub fn pending_checkpoints(paths: &Paths, bench_name: &str) -> Vec<PendingCheckp
         let Some(mission) = p.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Ok(st) = fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<MissionState>(&s).ok())
-            .ok_or(())
-        else {
+        let Some(st) = read_mission_header(&p) else {
             continue;
         };
         for (tab, rec) in &st.tabs {
@@ -280,10 +325,7 @@ pub fn find_mission_tab(
             .bench_state(&b)
             .join("web-missions")
             .join(format!("{mission}.json"));
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(st) = serde_json::from_str::<MissionState>(&text) else {
+        let Some(st) = read_mission_header(&path) else {
             continue;
         };
         if let Some(tab) = st.tabs.keys().next() {
@@ -312,9 +354,7 @@ pub(crate) fn other_mission_tabs(
         if p.file_name().and_then(|n| n.to_str()) == Some(current_file.as_str()) {
             continue;
         }
-        if let Ok(text) = fs::read_to_string(&p)
-            && let Ok(st) = serde_json::from_str::<MissionState>(&text)
-        {
+        if let Some(st) = read_mission_header(&p) {
             for tid in st.tabs.keys() {
                 owned.insert(tid.clone());
             }

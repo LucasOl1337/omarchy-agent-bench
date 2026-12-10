@@ -6,7 +6,9 @@ mod overlay;
 pub(crate) mod state;
 pub(crate) mod tiling;
 
-pub use state::{find_mission_tab, live_mission_summaries, pending_checkpoints};
+pub use state::{
+    bench_mission_snapshot, find_mission_tab, live_mission_summaries, pending_checkpoints,
+};
 pub use tiling::tile_bench;
 
 #[cfg(test)]

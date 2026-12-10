@@ -1,7 +1,7 @@
 use crate::bench;
 use crate::config::{Paths, atomic_write_private, normalize_name, unix_now};
 use crate::web::cdp::CdpClient;
-use crate::web::state::MissionState;
+use crate::web::state::read_mission_header;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -231,10 +231,7 @@ fn collect_active_stage_candidates(
                 continue;
             }
         }
-        let Ok(text) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(st) = serde_json::from_str::<MissionState>(&text) else {
+        let Some(st) = read_mission_header(&p) else {
             continue;
         };
         if !current_browser.is_empty() && !st.browser.is_empty() && st.browser != current_browser {
@@ -355,8 +352,7 @@ pub(crate) async fn sync_stage_layout(
                 let Some(m_name) = p.file_stem().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if let Ok(text) = fs::read_to_string(&p)
-                    && let Ok(st) = serde_json::from_str::<MissionState>(&text)
+                if let Some(st) = read_mission_header(&p)
                     && (current_browser.is_empty()
                         || st.browser.is_empty()
                         || st.browser == current_browser)

@@ -8,43 +8,165 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const ACTION_ROLES: &[&str] = &[
-    "button",
-    "link",
-    "textbox",
-    "searchbox",
-    "combobox",
-    "checkbox",
-    "radio",
-    "switch",
-    "menuitem",
-    "tab",
-    "slider",
-    "spinbutton",
-    "option",
-    "treeitem",
-];
+#[inline]
+fn is_action_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "link"
+            | "textbox"
+            | "searchbox"
+            | "combobox"
+            | "checkbox"
+            | "radio"
+            | "switch"
+            | "menuitem"
+            | "tab"
+            | "slider"
+            | "spinbutton"
+            | "option"
+            | "treeitem"
+    )
+}
 
-const REGION_ROLES: &[&str] = &[
-    "RootWebArea",
-    "main",
-    "navigation",
-    "region",
-    "article",
-    "complementary",
-    "form",
-    "dialog",
-    "banner",
-    "contentinfo",
-    "list",
-    "group",
-];
+#[inline]
+fn is_region_role(role: &str) -> bool {
+    matches!(
+        role,
+        "RootWebArea"
+            | "main"
+            | "navigation"
+            | "region"
+            | "article"
+            | "complementary"
+            | "form"
+            | "dialog"
+            | "banner"
+            | "contentinfo"
+            | "list"
+            | "group"
+    )
+}
+
+/// Case-insensitive substring check against an already-lowercased `needle_lower`.
+/// Zero heap allocations: ASCII fast path compares bytes directly; Unicode uses `scratch`.
+fn contains_lowercased(haystack: &str, needle_lower: &str, scratch: &mut String) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() && haystack.is_ascii() {
+        return false;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let first = nb[0];
+        let hb = haystack.as_bytes();
+        let n = nb.len();
+        if n > hb.len() {
+            return false;
+        }
+        let end = hb.len() - n;
+        let mut i = 0;
+        while i <= end {
+            if hb[i].to_ascii_lowercase() == first && hb[i..i + n].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+    scratch.clear();
+    for ch in haystack.chars() {
+        for lc in ch.to_lowercase() {
+            scratch.push(lc);
+        }
+    }
+    scratch.contains(needle_lower)
+}
+
+fn value_fields_match(val: &Value, needle_lower: &str, scratch: &mut String) -> bool {
+    match val {
+        Value::String(s) => contains_lowercased(s, needle_lower, scratch),
+        Value::Bool(b) => (if *b { "true" } else { "false" }).contains(needle_lower),
+        Value::Null => "null".contains(needle_lower),
+        Value::Number(num) => {
+            scratch.clear();
+            let _ = write!(scratch, "{num}");
+            scratch.contains(needle_lower)
+        }
+        Value::Array(arr) => arr.iter().any(|v| value_fields_match(v, needle_lower, scratch)),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            contains_lowercased(k, needle_lower, scratch)
+                || value_fields_match(v, needle_lower, scratch)
+        }),
+    }
+}
+
+/// Check whether a JSON item matches `query_lower` with the same semantics as
+/// `item.to_string().to_lowercase().contains(query_lower)`, without per-item JSON serialization.
+pub(crate) fn item_matches_query(
+    item: &Value,
+    query_lower: &str,
+    scratch: &mut String,
+    json_buf: &mut String,
+) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    let needs_raw_json = query_lower
+        .bytes()
+        .any(|b| matches!(b, b'"' | b':' | b'{' | b'}' | b'[' | b']' | b',' | b'\\'));
+    if !needs_raw_json {
+        return value_fields_match(item, query_lower, scratch);
+    }
+    json_buf.clear();
+    let _ = write!(json_buf, "{item}");
+    contains_lowercased(json_buf, query_lower, scratch)
+}
+
+/// Filter and paginate AX items in a single pass, cloning ONLY the `<= limit` returned items.
+pub(crate) fn filter_and_paginate_items(
+    items: &[Value],
+    query_lower: &str,
+    offset: usize,
+    limit: usize,
+) -> (usize, Vec<Value>, Option<usize>) {
+    if query_lower.is_empty() {
+        let total = items.len();
+        let slice = items.iter().skip(offset).take(limit).cloned().collect();
+        let next_offset = if offset.saturating_add(limit) < total {
+            Some(offset + limit)
+        } else {
+            None
+        };
+        return (total, slice, next_offset);
+    }
+    let mut total = 0usize;
+    let mut slice = Vec::with_capacity(limit.min(items.len()));
+    let mut scratch = String::with_capacity(128);
+    let mut json_buf = String::new();
+    for item in items {
+        if item_matches_query(item, query_lower, &mut scratch, &mut json_buf) {
+            if total >= offset && slice.len() < limit {
+                slice.push(item.clone());
+            }
+            total += 1;
+        }
+    }
+    let next_offset = if offset.saturating_add(limit) < total {
+        Some(offset + limit)
+    } else {
+        None
+    };
+    (total, slice, next_offset)
+}
 
 pub(crate) async fn discover_frames(
     cdp: &mut CdpClient,
@@ -163,8 +285,9 @@ pub(crate) fn parse_ax_nodes(
     nodes: &[Value],
     token: &str,
 ) -> (Vec<Value>, HashMap<String, RefInfo>) {
-    let mut items = Vec::new();
-    let mut refs = HashMap::new();
+    let est = nodes.len() / 2;
+    let mut items = Vec::with_capacity(est);
+    let mut refs = HashMap::with_capacity(est);
 
     for n in nodes {
         if n.get("ignored").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -183,8 +306,8 @@ pub(crate) fn parse_ax_nodes(
             .unwrap_or("")
             .to_string();
         let backend = n.get("backendDOMNodeId").and_then(|v| v.as_i64());
-        let is_std_action = ACTION_ROLES.contains(&role);
-        let is_region = REGION_ROLES.contains(&role);
+        let is_std_action = is_action_role(role);
+        let is_region = is_region_role(role);
 
         // Extract properties (including focusable/clickable hints for modern SPAs!).
         let mut focusable = false;
@@ -274,13 +397,13 @@ pub(crate) async fn observe_page(
     };
     let mut nodes = Vec::new();
     for attempt in 0..5 {
-        let ax = cdp
+        let mut ax = cdp
             .call("Accessibility.getFullAXTree", ax_params.clone(), Some(sid))
             .await?;
         nodes = ax
-            .get("nodes")
-            .and_then(|v| v.as_array())
-            .cloned()
+            .get_mut("nodes")
+            .and_then(|v| v.as_array_mut())
+            .map(std::mem::take)
             .unwrap_or_default();
         if nodes.len() > 1 || attempt == 4 {
             break;
@@ -327,22 +450,9 @@ pub(crate) async fn observe_page(
         .unwrap_or(160)
         .clamp(1, 1000) as usize;
 
-    let filtered: Vec<Value> = if query.is_empty() {
-        items.clone()
-    } else {
-        items
-            .iter()
-            .filter(|i| i.to_string().to_lowercase().contains(&query))
-            .cloned()
-            .collect()
-    };
-
-    let page_slice: Vec<Value> = filtered.iter().skip(offset).take(limit).cloned().collect();
-    let next_offset = if offset + limit < filtered.len() {
-        Some(offset + limit)
-    } else {
-        None
-    };
+    let (filtered_total, page_slice, next_offset) =
+        filter_and_paginate_items(&items, &query, offset, limit);
+    let snapshot_total = items.len();
 
     let sent_here = check_sent_here(ctx.paths, ctx.bench_name, &url);
 
@@ -350,7 +460,7 @@ pub(crate) async fn observe_page(
         token: token.clone(),
         url: url.clone(),
         frame_id: cur_frame_id.clone(),
-        items: items.clone(),
+        items,
         refs: refs.clone(),
     };
 
@@ -376,8 +486,8 @@ pub(crate) async fn observe_page(
         "snapshot": token,
         "frame_id": cur_frame_id,
         "source": "captured",
-        "total": filtered.len(),
-        "snapshot_total": items.len(),
+        "total": filtered_total,
+        "snapshot_total": snapshot_total,
         "next_offset": next_offset,
         "sent_here": sent_here,
     });
@@ -397,18 +507,24 @@ pub(crate) fn diff_snapshots(
     curr: &StoredSnapshot,
     query: &str,
 ) -> (Vec<Value>, Value) {
-    let filter = |items: &[Value]| -> HashMap<String, Value> {
-        items
-            .iter()
-            .filter(|i| query.is_empty() || i.to_string().to_lowercase().contains(query))
-            .filter_map(|i| {
-                let id = i.get("id")?.as_str()?.to_string();
-                Some((id, i.clone()))
-            })
-            .collect()
-    };
-    let old = filter(&prev.items);
-    let new = filter(&curr.items);
+    let mut scratch = String::with_capacity(128);
+    let mut json_buf = String::new();
+    let mut old: HashMap<&str, &Value> = HashMap::with_capacity(prev.items.len());
+    for item in &prev.items {
+        if item_matches_query(item, query, &mut scratch, &mut json_buf)
+            && let Some(id) = item.get("id").and_then(|v| v.as_str())
+        {
+            old.insert(id, item);
+        }
+    }
+    let mut new: HashMap<&str, &Value> = HashMap::with_capacity(curr.items.len());
+    for item in &curr.items {
+        if item_matches_query(item, query, &mut scratch, &mut json_buf)
+            && let Some(id) = item.get("id").and_then(|v| v.as_str())
+        {
+            new.insert(id, item);
+        }
+    }
     let mut changes = Vec::new();
     let (mut added, mut changed, mut removed, mut unchanged) = (0usize, 0, 0, 0);
     for (id, item) in &new {
@@ -477,28 +593,15 @@ pub(crate) fn read_stored_snapshot(state: &MissionState, tab: &str, args: &Value
         .unwrap_or(160)
         .clamp(1, 1000) as usize;
 
-    let filtered: Vec<Value> = if query.is_empty() {
-        snap.items.clone()
-    } else {
-        snap.items
-            .iter()
-            .filter(|i| i.to_string().to_lowercase().contains(&query))
-            .cloned()
-            .collect()
-    };
-    let slice: Vec<Value> = filtered.iter().skip(offset).take(limit).cloned().collect();
-    let next_offset = if offset + limit < filtered.len() {
-        Some(offset + limit)
-    } else {
-        None
-    };
+    let (total, slice, next_offset) =
+        filter_and_paginate_items(&snap.items, &query, offset, limit);
     Ok(json!({
         "tab": tab,
         "url": snap.url,
         "snapshot": snap.token,
         "source": "stored",
         "mode": "full",
-        "total": filtered.len(),
+        "total": total,
         "snapshot_total": snap.items.len(),
         "items": slice,
         "next_offset": next_offset,
