@@ -356,6 +356,31 @@ fn compute_tile_rects_non_overlapping_for_1_2_3_4_missions() {
 }
 
 #[test]
+fn doctor_checks_the_named_bench_with_and_without_the_views_supervisor() {
+    use crate::bench::doctor_layout;
+
+    let (root, paths) = temp_paths("doctor-layout");
+    let monitors = vec![("DP-1".into(), 1920, 1080, "Monitor".into())];
+    let mut cfg = BenchConfig {
+        station: Some(9),
+        ..Default::default()
+    };
+    let supervisor = json!(resolve_layout(&paths, &cfg, &monitors));
+    cfg.station = Some(8);
+    cfg.bench_stations.insert("example".into(), 7);
+
+    for (snapshot, default_station) in [(Some(supervisor), 9), (None, 8), (Some(json!({})), 8)] {
+        let other = doctor_layout(&paths, &cfg, "other", snapshot.clone(), &monitors);
+        assert_eq!(other.station, Some(default_station));
+        let own = doctor_layout(&paths, &cfg, "example", snapshot, &monitors);
+        assert_eq!(own.station, Some(7));
+        assert!(own.contains(7));
+        assert!(!own.contains(default_station as i32));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn station_9_takes_precedence_over_legacy_workspaces_file_and_honors_bench_overrides() {
     use crate::config::resolve_layout_for_bench;
     use std::collections::BTreeMap;

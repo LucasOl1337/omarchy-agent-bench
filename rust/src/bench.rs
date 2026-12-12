@@ -1683,21 +1683,32 @@ fn bin_in_path(name: &str) -> bool {
     false
 }
 
+// The views supervisor publishes its default layout. Apply the same per-bench
+// selection used to place the viewer before evaluating workspace_reserved.
+pub(crate) fn doctor_layout(
+    paths: &Paths,
+    cfg: &BenchConfig,
+    name: &str,
+    supervisor: Option<Value>,
+    monitors: &[(String, u32, u32, String)],
+) -> crate::config::WorkspaceLayout {
+    let default = supervisor
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_else(|| crate::config::resolve_layout(paths, cfg, monitors));
+    crate::config::resolve_layout_for_bench(paths, cfg, name, &default, monitors)
+}
+
 /// Sanitized diagnostic report for a bench and host stack (never leaks page URLs or credentials).
 pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
     let name = validate_name(name)?;
     let views_layout = views_rpc(paths, "layout", "").ok();
     let views_alive = views_layout.is_some();
-    let layout: crate::config::WorkspaceLayout = views_layout
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_else(|| {
-            let live_mons: Vec<(String, u32, u32, String)> = hypr::monitors()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|m| (m.name, m.width, m.height, m.description))
-                .collect();
-            crate::config::resolve_layout(paths, cfg, &live_mons)
-        });
+    let monitors: Vec<_> = hypr::monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.name, m.width, m.height, m.description))
+        .collect();
+    let layout = doctor_layout(paths, cfg, &name, views_layout, &monitors);
     let render = detect_integrated_gpu();
     let bins = ["Xvnc", "openbox", "chromium", "vncviewer", "xdotool", "xclip"];
     let missing_bins: Vec<&str> = bins.iter().copied().filter(|b| !bin_in_path(b)).collect();
