@@ -404,6 +404,44 @@ fn station_9_takes_precedence_over_legacy_workspaces_file_and_honors_bench_overr
 }
 
 #[test]
+fn single_monitor_overrides_follow_station_map_before_monitor_filtering() {
+    use crate::config::resolve_layout_for_bench;
+
+    let (root, paths) = temp_paths("single-monitor");
+    let cfg: BenchConfig = toml::from_str(r#"
+station = 9
+[bench_stations]
+dailywork-campanhas = 7
+dailywork-netally = 6
+[single_monitor_bench_stations]
+dailywork-campanhas = 8
+dailywork-navegacao = 8
+[station_monitors]
+7 = ["HDMI-A-1"]
+"#).unwrap();
+    let dir = root.join("state/omarchy/station");
+    fs::create_dir_all(&dir).unwrap();
+    for n in [3, 1, 2, 1, 3] {
+        let outputs = &["HDMI-A-1", "DP-1", "DP-3"][..n];
+        let map = json!({ "mapping": { "outputs": outputs } });
+        fs::write(dir.join("workspace-map.json"), map.to_string()).unwrap();
+        let default = resolve_layout(&paths, &cfg, &[]);
+        let layout = |name| resolve_layout_for_bench(&paths, &cfg, name, &default, &[]);
+        let campaigns = layout("dailywork-campanhas");
+        assert_eq!(campaigns.workspaces, vec![if n == 1 { 8 } else { 6 * n as i32 + 1 }]);
+        let navigation = layout("dailywork-navegacao");
+        if n == 1 {
+            assert_eq!(navigation.workspaces, vec![8]);
+        } else {
+            assert_eq!(navigation, default);
+        }
+        assert_eq!(layout("cofre"), default);
+        assert_eq!(layout("dailywork-netally").station, Some(6));
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn area_proportional_distribution_fills_empty_monitors_then_balances_by_screen_area() {
     use crate::views::{choose_station_workspace, ideal_station_counts};
     use std::collections::BTreeMap;

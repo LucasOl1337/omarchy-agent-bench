@@ -1220,6 +1220,10 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
             }
             _ = scan_tick.tick() => {
                 let mut s = sup.lock().unwrap();
+                // Keep the default group in sync when a bench returns to it after hotplug.
+                if !s.cfg.single_monitor_bench_stations.is_empty() {
+                    s.refresh_layout();
+                }
                 s.scan_benches();
                 s.publish_bar();
             }

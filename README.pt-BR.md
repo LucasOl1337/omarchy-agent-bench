@@ -38,6 +38,10 @@ always_open = ["dailywork-campanhas"]    # Chromium dessas bancadas nunca fecha 
 [bench_stations]
 dailywork-campanhas = 7                  # esta bancada vive na Station 7
 
+[single_monitor_bench_stations]
+dailywork-campanhas = 8                  # só quando o mapa da Station tem uma saída
+dailywork-navegacao = 8
+
 [station_monitors]
 7 = ["HDMI-A-1"]                         # na Station 7, bancadas só usam estes monitores, nesta ordem
 ```

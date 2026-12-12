@@ -31,6 +31,8 @@ pub struct BenchConfig {
     /// Per-bench Station overrides (e.g. `dailywork-campanhas = 7` so it lives on DailyWork's Station 7).
     #[serde(default)]
     pub bench_stations: BTreeMap<String, u32>,
+    /// Overrides for a single Station output, before any per-Station monitor filtering.
+    pub single_monitor_bench_stations: BTreeMap<String, u32>,
     /// Per-Station monitor preference, keyed by Station number (e.g. `7 = ["DP-1", "HDMI-A-1"]`).
     /// Benches on that Station use only these monitors and pack into the first one that still
     /// fits, spilling to the next only when the tile would drop below the minimum viewport.
@@ -62,6 +64,7 @@ impl Default for BenchConfig {
         Self {
             station: None,
             bench_stations: BTreeMap::new(),
+            single_monitor_bench_stations: BTreeMap::new(),
             station_monitors: BTreeMap::new(),
             always_open: Vec::new(),
             vault_monitor: None,
@@ -264,6 +267,11 @@ pub fn resolve_station_layout(
     vault_monitor: Option<&str>,
     live_monitors: &[(String, u32, u32, String)],
 ) -> WorkspaceLayout {
+    let outputs = station_outputs(paths, live_monitors);
+    station_layout(&outputs, station_num, vault_monitor, live_monitors)
+}
+
+fn station_outputs(paths: &Paths, live_monitors: &[(String, u32, u32, String)]) -> Vec<String> {
     let xdg_config = paths.config_dir.parent().unwrap_or(&paths.home);
     let xdg_state = paths.state_dir.parent().unwrap_or(&paths.home);
     let station_cfg_path = xdg_config.join("omarchy/station/config.json");
@@ -273,8 +281,7 @@ pub fn resolve_station_layout(
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok());
 
-    let station_num = station_num.max(1);
-    let outputs: Vec<String> = fs::read_to_string(&station_map_path)
+    fs::read_to_string(&station_map_path)
         .ok()
         .and_then(|s| serde_json::from_str::<StationMapFile>(&s).ok())
         .and_then(|m| m.mapping)
@@ -287,8 +294,16 @@ pub fn resolve_station_layout(
             } else {
                 vec!["HDMI-A-1".into(), "DP-1".into(), "DP-3".into()]
             }
-        });
+        })
+}
 
+fn station_layout(
+    outputs: &[String],
+    station_num: u32,
+    vault_monitor: Option<&str>,
+    live_monitors: &[(String, u32, u32, String)],
+) -> WorkspaceLayout {
+    let station_num = station_num.max(1);
     let n = outputs.len() as i32;
     let mut workspaces = Vec::with_capacity(outputs.len());
     let mut workspace_monitors = BTreeMap::new();
@@ -428,20 +443,30 @@ pub fn resolve_layout_for_bench(
     default_layout: &WorkspaceLayout,
     live_monitors: &[(String, u32, u32, String)],
 ) -> WorkspaceLayout {
-    if let Some(&override_station) = cfg.bench_stations.get(bench_name)
-        && override_station >= 1
-    {
-        return apply_station_monitors(
-            cfg,
-            resolve_station_layout(
-                paths,
-                override_station,
-                cfg.vault_monitor.as_deref(),
-                live_monitors,
-            ),
-        );
+    let regular = cfg.bench_stations.get(bench_name).copied().filter(|&n| n >= 1);
+    let single = cfg
+        .single_monitor_bench_stations
+        .get(bench_name)
+        .copied()
+        .filter(|&n| (1..=10).contains(&n) && default_layout.mode == LayoutMode::Station);
+    if regular.is_none() && single.is_none() {
+        return default_layout.clone();
     }
-    default_layout.clone()
+
+    // A three-output Station can reserve just one monitor for viewers. Count
+    // the full map before filtering, using the same snapshot for workspace IDs.
+    let outputs = station_outputs(paths, live_monitors);
+    let Some(station) = single
+        .filter(|_| outputs.len() == 1)
+        .or(regular)
+        .or(default_layout.station)
+    else {
+        return default_layout.clone();
+    };
+    apply_station_monitors(
+        cfg,
+        station_layout(&outputs, station, cfg.vault_monitor.as_deref(), live_monitors),
+    )
 }
 
 fn pick_vault_workspace(

@@ -38,6 +38,10 @@ always_open = ["dailywork-campanhas"]    # these benches never close Chromium fo
 [bench_stations]
 dailywork-campanhas = 7                  # this bench lives on Station 7
 
+[single_monitor_bench_stations]
+dailywork-campanhas = 8                  # only when the Station map has one output
+dailywork-navegacao = 8
+
 [station_monitors]
 7 = ["HDMI-A-1"]                         # on Station 7, benches only use these monitors, in order
 ```
