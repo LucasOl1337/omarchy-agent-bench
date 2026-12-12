@@ -1090,6 +1090,39 @@ pub struct BrowserSnapshot {
     pub error: Option<String>,
 }
 
+// A PID from the previous boot may already belong to a non-browser
+// process. Leave cleanup to Chromium and never remove a profile lock here.
+fn lock_predates_boot(lock: &Path, stat: &str) -> bool {
+    let boot = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let modified = fs::symlink_metadata(lock)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    matches!((modified, boot), (Some(m), Some(b)) if m.as_secs() < b)
+}
+
+#[test]
+fn stale_profile_lock_with_reused_pid() {
+    let path = Path::new(file!());
+    let t = fs::metadata(path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(lock_predates_boot(
+        path,
+        &format!("cpu 1 2\nbtime {}", t + 1)
+    ));
+    assert!(!lock_predates_boot(path, &format!("btime {t}")));
+    assert!(!lock_predates_boot(path, "btime invalid"));
+    assert!(!lock_predates_boot(path, ""));
+}
+
 pub fn profile_owner_process(profile: &Path) -> Result<Option<(u32, Option<String>)>> {
     let lock = profile.join("SingletonLock");
     let Ok(target) = fs::read_link(&lock) else {
@@ -1130,6 +1163,12 @@ pub fn profile_owner_process(profile: &Path) -> Result<Option<(u32, Option<Strin
         .and_then(|n| n.to_str())
         .unwrap_or("");
     if exe_name != "chromium" && exe_name != "chrome" {
+        if matches!(profile.join("SingletonSocket").try_exists(), Ok(false))
+            && let Ok(stat) = fs::read_to_string("/proc/stat")
+            && lock_predates_boot(&lock, &stat)
+        {
+            return Ok(None);
+        }
         bail!("CHROMIUM_LOCALIZACAO_INDETERMINADA: PID do lock não é Chromium");
     }
     let cgroup = fs::read_to_string(proc_dir.join("cgroup"))?;
