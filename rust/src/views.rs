@@ -36,6 +36,9 @@ pub struct ViewEntry {
     /// Temporary workspace when user uses `peek` to pull a bench to their current Station.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peeked_workspace: Option<i32>,
+    /// Viewer fechado por ociosidade; o Xvnc continua vivo.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parked: bool,
 }
 
 /// Estimate the smallest tile area under Hyprland's default `dwindle` spiral layout
@@ -167,6 +170,7 @@ struct Supervisor {
     retry_at: HashMap<String, Instant>,
     departed_since: HashMap<String, Instant>,
     applied_geometry: HashMap<String, (u32, u32)>,
+    reopened_at: HashMap<String, Instant>,
     last_bar_json: String,
     last_gc: Instant,
 }
@@ -219,7 +223,8 @@ impl Supervisor {
         {
             for (name, mut e) in old {
                 e.viewer_pid = None;
-                e.launched = false;
+                // Uma bancada recolhida continua recolhida depois de reiniciar o supervisor.
+                e.launched = e.parked;
                 entries.insert(name, e);
             }
         }
@@ -234,6 +239,7 @@ impl Supervisor {
             retry_at: HashMap::new(),
             departed_since: HashMap::new(),
             applied_geometry: HashMap::new(),
+            reopened_at: HashMap::new(),
             last_bar_json: String::new(),
             last_gc: Instant::now(),
         }
@@ -508,6 +514,56 @@ impl Supervisor {
         let _ = atomic_write_private(&self.paths.view_workspaces_tsv(), tsv.as_bytes());
     }
 
+    /// A Station só mostra bancada em uso: sem missão viva ou parada além de `idle_seconds`, o
+    /// Vncviewer fecha e o Xvnc (com o Chromium) segue pronto. Lucas, 12/12/2026: nove janelas
+    /// "aguardando missão" poluíam o alternador de janelas.
+    fn wants_viewer(&self, name: &str) -> bool {
+        if self.cfg.always_open.iter().any(|n| n == name) {
+            return true;
+        }
+        if mode_of(&self.paths, name).0 != ControlMode::Agente {
+            return true;
+        }
+        // Aberta de propósito (ensure, dock, peek): a missão ainda pode estar nascendo.
+        if self
+            .reopened_at
+            .get(name)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(180))
+        {
+            return true;
+        }
+        let recent = last_activity(&self.paths, name)
+            .is_some_and(|ts| unix_now() - ts < self.cfg.idle_seconds as f64);
+        recent && !crate::web::live_mission_summaries(&self.paths, name).is_empty()
+    }
+
+    /// Fecha o viewer de uma bancada ociosa sem tocar no Xvnc. Fica `parked` até voltar a ter
+    /// uso; uma ação explícita (ensure, dock, peek, modo humano) reabre na hora. Nunca fecha a
+    /// janela que o humano está olhando.
+    fn park_viewer(&mut self, name: &str, focused_pid: i32) {
+        let Some(entry) = self.entries.get(name) else {
+            return;
+        };
+        if entry.parked || entry.viewer_pid.is_some_and(|p| p as i32 == focused_pid) {
+            return;
+        }
+        if let Some(mut child) = self.processes.remove(name) {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if let Some(win) = self.find_viewer_window(name) {
+            unsafe {
+                libc::kill(win.pid, libc::SIGTERM);
+            }
+        }
+        if let Some(e) = self.entries.get_mut(name) {
+            e.viewer_pid = None;
+            e.launched = true;
+            e.parked = true;
+        }
+        self.applied_geometry.remove(name);
+        self.save_registry();
+    }
+
     fn viewer_title(name: &str) -> String {
         format!("Bancada dos agentes — {name} - TigerVNC")
     }
@@ -527,6 +583,15 @@ impl Supervisor {
 
     fn ensure_viewer(&mut self, name: &str, reopen: bool) -> Result<Value> {
         let name = validate_name(name)?;
+        if reopen {
+            self.reopened_at.insert(name.clone(), Instant::now());
+            if let Some(e) = self.entries.get_mut(&name)
+                && e.parked
+            {
+                e.parked = false;
+                e.launched = false;
+            }
+        }
         let bench_layout = self.layout_for_bench(&name);
         if let Some(child) = self.processes.get_mut(&name)
             && matches!(child.try_wait(), Ok(None))
@@ -549,6 +614,7 @@ impl Supervisor {
                     launched: false,
                     last_exit_code: None,
                     peeked_workspace: None,
+                    parked: false,
                 },
             );
             self.save_registry();
@@ -918,8 +984,19 @@ impl Supervisor {
             }
         }
         alive.sort();
+        let focused = hypr::active_window().map(|w| w.pid).unwrap_or(0);
         for name in &alive {
-            let _ = self.ensure_viewer(name, false);
+            if self.wants_viewer(name) {
+                if let Some(e) = self.entries.get_mut(name)
+                    && e.parked
+                {
+                    e.parked = false;
+                    e.launched = false;
+                }
+                let _ = self.ensure_viewer(name, false);
+            } else {
+                self.park_viewer(name, focused);
+            }
         }
         let dead: Vec<String> = self
             .entries
