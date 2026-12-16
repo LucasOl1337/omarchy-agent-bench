@@ -67,6 +67,13 @@ pub struct BenchConfig {
     pub cpu_quota_normal: String,
     /// Explicit workspace override (e.g. notebook without Station).
     pub workspaces: Option<Vec<i32>>,
+    /// Benches that live on another machine, by SSH host (e.g. `napassarela-temu = "pc-isa"`).
+    /// `ensure`/`cdp`/`browser-status`/`agent-bench-web` run there over SSH and the remote CDP
+    /// is exposed on a local port by `agent-bench-tunnel@NAME.service`.
+    pub remote_benches: BTreeMap<String, String>,
+    /// Never open Station viewers (machine that only hosts benches for another PC, so its own
+    /// user never gets bench windows on her screen).
+    pub no_viewers: bool,
 }
 
 impl Default for BenchConfig {
@@ -98,6 +105,8 @@ impl Default for BenchConfig {
             cpu_quota_normal: env::var("AGENT_BENCH_COTA_FORA_DA_FILA")
                 .unwrap_or_else(|_| "300%".to_string()),
             workspaces: None,
+            remote_benches: BTreeMap::new(),
+            no_viewers: false,
         }
     }
 }

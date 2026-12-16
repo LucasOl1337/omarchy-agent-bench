@@ -1652,6 +1652,10 @@ pub fn ensure(
     with_browser: bool,
     url: Option<&str>,
 ) -> Result<Value> {
+    // MCP `bench_ensure`/`bench_cdp`/`bench_browser` of a bench hosted on another machine.
+    if let Some(host) = crate::remote::remote_host(&paths.load_config(), name) {
+        return crate::remote::ensure(paths, name, &host, with_browser, url);
+    }
     let info = start(paths, name, owner)?;
     let view = views_rpc(paths, "ensure", name).unwrap_or_else(|_| json!({}));
     let cdp = if with_browser || url.is_some() {

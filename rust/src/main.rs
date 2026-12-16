@@ -7,6 +7,7 @@ mod gpu;
 mod human;
 mod hypr;
 mod profiles;
+mod remote;
 mod views;
 mod web;
 
@@ -236,6 +237,9 @@ enum Cmd {
         origin: Option<String>,
         #[arg(long)]
         field: Option<String>,
+        /// fill-secret: read the secret from stdin (remote bench proxied by another machine)
+        #[arg(long, hide = true)]
+        secret_stdin: bool,
     },
     /// Show installed engine version, GPU target, and Station layout
     Versao,
@@ -245,6 +249,9 @@ enum Cmd {
     Serve { name: String },
     #[command(name = "_close-browser", hide = true)]
     CloseBrowser { name: String },
+    /// Persistent SSH tunnel of a remote bench (run by agent-bench-tunnel@NAME.service)
+    #[command(name = "_tunnel", hide = true)]
+    Tunnel { name: String },
     #[command(name = "_uinput-guard", hide = true)]
     UinputGuard {
         #[arg(trailing_var_arg = true, required = true)]
@@ -315,8 +322,98 @@ async fn run_fila_promotor(paths: &Paths, cfg: &config::BenchConfig) -> Result<(
     }
 }
 
-async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd: Cmd) -> Result<i32> {
+/// Commands for a bench listed in `[remote_benches]` run on that host (see `remote.rs`).
+/// Returns `None` for local benches and commands that stay local.
+async fn dispatch_remote(paths: &Paths, cfg: &config::BenchConfig, cmd: &Cmd) -> Result<Option<i32>> {
+    let host_of = |n: &str| -> Result<Option<(String, String)>> {
+        let n = normalize_name(n)?;
+        Ok(remote::remote_host(cfg, &n).map(|h| (n, h)))
+    };
+    let strip = |argv: &[String]| -> Vec<String> {
+        if argv.first().map(String::as_str) == Some("--") { argv[1..].to_vec() } else { argv.to_vec() }
+    };
     match cmd {
+        Cmd::Ensure { name, browser, url } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            print_json(&remote::ensure(paths, &n, &h, *browser, url.as_deref())?);
+            Ok(Some(0))
+        }
+        Cmd::Start { name } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            print_json(&remote::ensure(paths, &n, &h, false, None)?);
+            Ok(Some(0))
+        }
+        Cmd::Cdp { name, url } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let info = remote::ensure(paths, &n, &h, true, url.as_deref())?;
+            let cdp = info.get("cdp").cloned().unwrap_or_else(|| json!({}));
+            print_json(&cdp);
+            Ok(Some(if cdp.get("status").and_then(|v| v.as_str()) == Some("conectado") { 0 } else { 1 }))
+        }
+        Cmd::Browser { name, urls } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let info = remote::ensure(paths, &n, &h, true, urls.first().map(String::as_str))?;
+            let cdp = info.get("cdp").cloned().unwrap_or_else(|| json!({}));
+            print_json(&cdp);
+            Ok(Some(if cdp.get("status").and_then(|v| v.as_str()) == Some("conectado") { 0 } else { 1 }))
+        }
+        Cmd::BrowserStatus { name } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let snap = remote::browser_status(paths, &n, &h)?;
+            print_json(&snap);
+            Ok(Some(if snap.get("status").and_then(|v| v.as_str()) == Some("conectado") { 0 } else { 1 }))
+        }
+        Cmd::Stop { name, preserve_profile } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            Ok(Some(remote::stop(paths, &n, &h, *preserve_profile)?))
+        }
+        Cmd::Status { name } | Cmd::Doctor { name } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let sub = if matches!(cmd, Cmd::Status { .. }) { "status" } else { "doctor" };
+            Ok(Some(remote::passthrough(paths, &n, &h, &[sub.into(), n.clone()], None)?))
+        }
+        Cmd::Exec { name, argv } | Cmd::Launch { name, argv } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let sub = if matches!(cmd, Cmd::Exec { .. }) { "exec" } else { "launch" };
+            let mut a = vec![sub.to_string(), n.clone(), "--".into()];
+            a.extend(strip(argv));
+            Ok(Some(remote::passthrough(paths, &n, &h, &a, None)?))
+        }
+        Cmd::Clipboard { name, set } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            if *set {
+                let mut buf = Vec::new();
+                std::io::stdin().read_to_end(&mut buf)?;
+                Ok(Some(remote::passthrough(paths, &n, &h, &["clipboard".into(), n.clone(), "--set".into()], Some(&buf))?))
+            } else {
+                Ok(Some(remote::passthrough(paths, &n, &h, &["clipboard".into(), n.clone()], None)?))
+            }
+        }
+        Cmd::Screenshot { name, output } => {
+            let Some((n, h)) = host_of(name)? else { return Ok(None) };
+            let abs = if Path::new(output).is_absolute() {
+                output.clone()
+            } else {
+                env::current_dir()?.join(output).to_string_lossy().into_owned()
+            };
+            remote::desktop_screenshot(paths, &n, &h, Path::new(&abs))?;
+            print_json(&json!({ "path": abs, "remote": h }));
+            Ok(Some(0))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd: Cmd) -> Result<i32> {
+    if let Some(code) = dispatch_remote(paths, cfg, &cmd).await? {
+        return Ok(code);
+    }
+    match cmd {
+        Cmd::Tunnel { name } => {
+            let name = normalize_name(&name)?;
+            remote::exec_tunnel(paths, &name)?;
+            Ok(0)
+        }
         Cmd::Boot { name } => {
             bench::boot(paths, cfg, &name)?;
             Ok(0)
@@ -670,8 +767,14 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             vault_profile,
             origin,
             field,
+            secret_stdin,
         } => {
             let started = Instant::now();
+            if secret_stdin {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let _ = remote::SECRET_FROM_STDIN.set(buf);
+            }
             let mut map = serde_json::Map::new();
             map.insert("bench".into(), json!(bench));
             map.insert("mission".into(), json!(mission));

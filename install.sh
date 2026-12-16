@@ -103,6 +103,21 @@ TasksMax=4096
 WantedBy=default.target
 EOF
 
+# Persistent SSH tunnel to the CDP of a bench hosted on another machine ([remote_benches]).
+cat > "$sysdir/agent-bench-tunnel@.service" <<EOF
+[Unit]
+Description=Agent Bench v2 SSH tunnel to remote bench %i
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=$bindir/agent-bench _tunnel %i
+Restart=always
+RestartSec=5
+UMask=0077
+EOF
+
 cat > "$sysdir/agent-bench-views.service" <<EOF
 [Unit]
 Description=Agent Bench v2 event-driven views supervisor (Station/Hyprland)

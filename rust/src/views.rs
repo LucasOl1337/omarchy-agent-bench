@@ -518,6 +518,9 @@ impl Supervisor {
     /// Vncviewer fecha e o Xvnc (com o Chromium) segue pronto. Lucas, 12/12/2026: nove janelas
     /// "aguardando missão" poluíam o alternador de janelas.
     fn wants_viewer(&self, name: &str) -> bool {
+        if self.cfg.no_viewers {
+            return false;
+        }
         if self.cfg.always_open.iter().any(|n| n == name) {
             return true;
         }
@@ -583,6 +586,11 @@ impl Supervisor {
 
     fn ensure_viewer(&mut self, name: &str, reopen: bool) -> Result<Value> {
         let name = validate_name(name)?;
+        if self.cfg.no_viewers {
+            // Host only serves benches to another PC: no window on this user's screen.
+            let _ = self.live_bench(&name)?;
+            return Ok(json!({ "name": name, "viewer": false, "no_viewers": true }));
+        }
         if reopen {
             self.reopened_at.insert(name.clone(), Instant::now());
             if let Some(e) = self.entries.get_mut(&name)
@@ -805,6 +813,9 @@ impl Supervisor {
             return self.entry_reply(name);
         }
         let reply = self.ensure_viewer(name, true)?;
+        if self.cfg.no_viewers {
+            return Ok(reply);
+        }
         let target_ws = self.entries[name].workspace;
         if let Some(win) = self.find_viewer_window(name)
             && win.workspace.id != target_ws
@@ -946,6 +957,9 @@ impl Supervisor {
     fn toggle_peek(&mut self, name: &str) -> Result<Value> {
         let name = validate_name(name)?;
         self.ensure_viewer(&name, true)?;
+        if self.cfg.no_viewers {
+            bail!("Esta máquina só hospeda bancadas (no_viewers): sem viewer para espiar.");
+        }
         let already_peeked = self.entries[&name].peeked_workspace.is_some();
         let win = self
             .find_viewer_window(&name)

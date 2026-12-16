@@ -773,6 +773,11 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
     args["bench"] = json!(bench_name);
     args["mission"] = json!(mission_name);
 
+    // Bench hosted by another machine (`[remote_benches]`): the remote engine does the work.
+    if let Some(host) = crate::remote::remote_host(&paths.load_config(), &bench_name) {
+        return crate::remote::web(paths, &bench_name, &host, args).await;
+    }
+
     // Auto-revive stopped bench or browser cleanly.
     let mut notes = serde_json::Map::new();
     if raw_bench != bench_name || raw_mission != mission_name {
@@ -2721,23 +2726,28 @@ async fn smart_fill_secret(
     };
 
     // 3. Read secret strictly in memory via `cofre` CLI (never logged, echoed, or stored).
-    let mut cmd = std::process::Command::new("cofre");
-    cmd.args([vault_profile, "pega", vault_item]);
-    if let Some(f) = field {
-        cmd.arg(f);
-    }
-    let output = cmd
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map_err(|e| anyhow!("cofre_exec_failed: {e}"))?;
-    if !output.status.success() {
-        bail!("cofre_fetch_failed: cofre {vault_profile} pega falhou (exit {})", output.status);
-    }
-    let secret = String::from_utf8(output.stdout)
-        .map_err(|_| anyhow!("cofre_utf8_invalid"))?
-        .trim_end_matches(['\r', '\n'])
-        .to_string();
+    //    A remote bench gets it from the machine that proxies the call, through SSH stdin.
+    let secret = if let Some(s) = crate::remote::SECRET_FROM_STDIN.get() {
+        s.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        let mut cmd = std::process::Command::new("cofre");
+        cmd.args([vault_profile, "pega", vault_item]);
+        if let Some(f) = field {
+            cmd.arg(f);
+        }
+        let output = cmd
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|e| anyhow!("cofre_exec_failed: {e}"))?;
+        if !output.status.success() {
+            bail!("cofre_fetch_failed: cofre {vault_profile} pega falhou (exit {})", output.status);
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|_| anyhow!("cofre_utf8_invalid"))?
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
+    };
     if secret.is_empty() {
         bail!("cofre_empty_secret: item sem valor");
     }

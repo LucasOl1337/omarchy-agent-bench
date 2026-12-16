@@ -658,3 +658,64 @@ fn counts_established_cdp_clients_from_proc_net_tcp() {
     assert_eq!(crate::bench::count_established_to(table, 19080), 1);
     assert_eq!(crate::bench::count_established_to(table, 19082), 0);
 }
+
+#[test]
+fn remote_benches_route_by_config_and_reject_option_like_hosts() {
+    let mut cfg = BenchConfig::default();
+    cfg.remote_benches.insert("napassarela-temu".into(), "pc-isa".into());
+    cfg.remote_benches.insert("evil".into(), "-oProxyCommand=x".into());
+    assert_eq!(crate::remote::remote_host(&cfg, "napassarela-temu").as_deref(), Some("pc-isa"));
+    assert_eq!(crate::remote::remote_host(&cfg, "napassarela-mercadolivre"), None);
+    assert_eq!(crate::remote::remote_host(&cfg, "evil"), None);
+    let parsed: BenchConfig = toml::from_str("[remote_benches]\nnapassarela-temu = \"pc-isa\"\n").unwrap();
+    assert_eq!(parsed.remote_benches.get("napassarela-temu").map(String::as_str), Some("pc-isa"));
+    assert!(!parsed.no_viewers);
+}
+
+#[test]
+fn remote_tunnel_port_skips_reserved_and_busy_ports() {
+    let reserved = [crate::remote::TUNNEL_PORT_FIRST];
+    let busy = crate::remote::TUNNEL_PORT_FIRST + 1;
+    let p = crate::remote::pick_port(&reserved, |p| p != busy).unwrap();
+    assert_eq!(p, crate::remote::TUNNEL_PORT_FIRST + 2);
+}
+
+#[test]
+fn remote_snapshot_exposes_only_local_endpoints() {
+    let mut snap = json!({
+        "status": "conectado", "pid": 4242, "port": 19080,
+        "browser_url": "http://127.0.0.1:19080",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:19080/devtools/browser/abc",
+        "lives_in": "napassarela-temu", "prepared": true
+    });
+    let version = json!({ "webSocketDebuggerUrl": "ws://127.0.0.1:29100/devtools/browser/abc" });
+    crate::remote::localize_snapshot(&mut snap, "pc-isa", Some((29100, &version)));
+    assert_eq!(snap["port"], 29100);
+    assert_eq!(snap["remote_port"], 19080);
+    assert_eq!(snap["browser_url"], "http://127.0.0.1:29100");
+    assert_eq!(snap["webSocketDebuggerUrl"], "ws://127.0.0.1:29100/devtools/browser/abc");
+    assert!(snap.get("pid").is_none(), "remote PID must never look like a local one");
+    assert_eq!(snap["remote_pid"], 4242);
+    assert_eq!(snap["lives_in"], "napassarela-temu");
+
+    let mut closed = json!({ "status": "fechado", "pid": 7, "port": 19081 });
+    crate::remote::localize_snapshot(&mut closed, "pc-isa", None);
+    assert!(closed.get("port").is_none() && closed.get("browser_url").is_none());
+}
+
+#[test]
+fn remote_web_argv_keeps_values_attached_and_quotes_shell() {
+    let args = json!({
+        "bench": "napassarela-temu", "mission": "m", "action": "fill",
+        "tab": "T1", "ref": "e3", "text": "--não-é-opção 'x'", "keep_tabs": ["a", "b"],
+        "timeout_ms": 5000, "marks": true
+    });
+    let argv = crate::remote::web_argv(&args);
+    assert_eq!(&argv[..3], &["web", "--bench=napassarela-temu", "--mission=m"]);
+    assert!(argv.contains(&"--text=--não-é-opção 'x'".to_string()));
+    assert!(argv.contains(&"--keep-tab=a".to_string()) && argv.contains(&"--keep-tab=b".to_string()));
+    assert!(argv.contains(&"--timeout-ms=5000".to_string()) && argv.contains(&"--marks".to_string()));
+    assert_eq!(&argv[argv.len() - 2..], &["--", "fill"]);
+    let cmd = crate::remote::remote_command(&argv);
+    assert!(cmd.contains("'--text=--não-é-opção '\\''x'\\'''"));
+}
