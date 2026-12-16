@@ -74,6 +74,10 @@ pub struct BenchConfig {
     /// Never open Station viewers (machine that only hosts benches for another PC, so its own
     /// user never gets bench windows on her screen).
     pub no_viewers: bool,
+    /// Extra WebSocket origins Chromium accepts on CDP (`--remote-allow-origins`), for a host
+    /// whose benches are reached through another machine's SSH tunnel on a different port
+    /// (e.g. `["http://127.0.0.1:29100"]`). Never `*`: any page could then drive the browser.
+    pub cdp_allow_origins: Vec<String>,
 }
 
 impl Default for BenchConfig {
@@ -107,6 +111,7 @@ impl Default for BenchConfig {
             workspaces: None,
             remote_benches: BTreeMap::new(),
             no_viewers: false,
+            cdp_allow_origins: Vec::new(),
         }
     }
 }

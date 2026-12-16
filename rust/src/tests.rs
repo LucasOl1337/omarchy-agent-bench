@@ -719,3 +719,16 @@ fn remote_web_argv_keeps_values_attached_and_quotes_shell() {
     let cmd = crate::remote::remote_command(&argv);
     assert!(cmd.contains("'--text=--não-é-opção '\\''x'\\'''"));
 }
+
+#[test]
+fn cdp_allow_origins_only_accepts_explicit_loopback_origins() {
+    let arg = crate::bench::cdp_allow_origins_arg(&[
+        "http://127.0.0.1:29100".into(),
+        "*".into(),
+        "http://evil.example:29100".into(),
+        "http://127.0.0.1".into(),
+        "http://localhost:29101".into(),
+    ]);
+    assert_eq!(arg.as_deref(), Some("--remote-allow-origins=http://127.0.0.1:29100,http://localhost:29101"));
+    assert_eq!(crate::bench::cdp_allow_origins_arg(&["*".into()]), None);
+}

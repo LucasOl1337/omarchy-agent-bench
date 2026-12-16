@@ -1368,6 +1368,24 @@ pub fn browser_snapshot(paths: &Paths, name: &str) -> BrowserSnapshot {
     snap
 }
 
+/// `--remote-allow-origins=` for explicit http(s)://127.0.0.1|localhost:PORT origins only.
+pub fn cdp_allow_origins_arg(origins: &[String]) -> Option<String> {
+    let ok: Vec<&str> = origins
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| {
+            url::Url::parse(o).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && matches!(u.host_str(), Some("127.0.0.1" | "localhost"))
+                    && u.port().is_some()
+                    && u.path() == "/"
+                    && !o.ends_with('/')
+            })
+        })
+        .collect();
+    (!ok.is_empty()).then(|| format!("--remote-allow-origins={}", ok.join(",")))
+}
+
 pub fn cdp_port_from_info(info: &Value) -> Result<u16> {
     let display = info
         .get("display")
@@ -1553,6 +1571,10 @@ pub fn open_browser(
         ];
         if let Some(scale) = info.get("browser_scale").and_then(|v| v.as_str()) {
             argv.push(format!("--force-device-scale-factor={scale}"));
+        }
+        let origins = cdp_allow_origins_arg(&paths.load_config().cdp_allow_origins);
+        if let Some(arg) = origins {
+            argv.push(arg);
         }
         argv.extend(extension_args(paths, &st));
         let standby_url =
