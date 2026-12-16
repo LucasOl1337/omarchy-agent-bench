@@ -139,8 +139,20 @@ EOF
 if [[ "$install_plugin" -eq 1 && -d "$root/contrib/omarchy/plugin/lol.benches" ]]; then
   pdir="$real_home/.config/omarchy/plugins/lol.benches"
   mkdir -p "$pdir"
-  cp -f "$root/contrib/omarchy/plugin/lol.benches/"* "$pdir/"
-  echo "Installed QML bar widget to $pdir"
+  # Copy only changed files: touching the plugin makes the Omarchy shell reload its plugins
+  # (Station included) even when nothing changed.
+  changed=0
+  for f in "$root/contrib/omarchy/plugin/lol.benches/"*; do
+    if ! cmp -s "$f" "$pdir/$(basename "$f")"; then
+      cp -f "$f" "$pdir/"
+      changed=1
+    fi
+  done
+  if [[ "$changed" -eq 1 ]]; then
+    echo "Installed QML bar widget to $pdir"
+  else
+    echo "QML bar widget already up to date in $pdir"
+  fi
 fi
 
 if [[ "$enable_services" -eq 1 ]]; then

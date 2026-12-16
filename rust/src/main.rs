@@ -96,6 +96,11 @@ enum Cmd {
         #[arg(default_value = VAULT)]
         name: String,
     },
+    /// Show (or with --apply run) the idle reaper decision for each live bench
+    Reap {
+        #[arg(long)]
+        apply: bool,
+    },
     Gc {
         #[arg(long)]
         apply: bool,
@@ -488,6 +493,22 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             print_json(&bench::doctor(paths, cfg, &name)?);
             Ok(0)
         }
+        Cmd::Reap { apply } => {
+            let cfg = paths.load_config();
+            let open = read_open_viewers(paths);
+            let report = bench::reap_report(paths, &cfg, &open);
+            let done = if apply { bench::reap_idle(paths, &cfg, &open) } else { Vec::new() };
+            print_json(&json!({
+                "stop_idle_seconds": cfg.stop_idle_seconds,
+                "idle_seconds": cfg.idle_seconds,
+                "never_stop": cfg.never_stop,
+                "always_open": cfg.always_open,
+                "browser_recycle_mib": cfg.browser_recycle_mib,
+                "benches": report,
+                "applied": done,
+            }));
+            Ok(0)
+        }
         Cmd::Gc { apply, days, ephemeral_only } => {
             print_json(&serde_json::to_value(gc_sessions(paths, days, apply, ephemeral_only))?);
             Ok(0)
@@ -710,4 +731,22 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             }
         }
     }
+}
+
+/// Viewers currently shown, from the supervisor's `views.json` registry.
+fn read_open_viewers(paths: &Paths) -> Vec<String> {
+    std::fs::read_to_string(paths.views_json())
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .map(|m| {
+            m.into_iter()
+                .filter(|(_, e)| {
+                    e.get("viewer_pid").is_some_and(|p| !p.is_null())
+                        && !e.get("parked").and_then(|p| p.as_bool()).unwrap_or(false)
+                })
+                .map(|(n, _)| n)
+                .collect()
+        })
+        .unwrap_or_default()
 }

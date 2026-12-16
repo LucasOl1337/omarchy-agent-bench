@@ -51,6 +51,16 @@ pub struct BenchConfig {
     pub remote_resize: bool,
     /// Idle timeout in seconds before reaping inactive benches (default: 900s).
     pub idle_seconds: u64,
+    /// Persistent benches idle for this long stop completely (Xvnc + service, profile kept);
+    /// the next `ensure`/`cdp`/`agent-bench-web` starts them again. `None` keeps the old
+    /// behaviour (only Chromium closes).
+    pub stop_idle_seconds: Option<u64>,
+    /// Benches that never stop for inactivity (shared or someone else's), on top of `cofre`
+    /// and `always_open`.
+    pub never_stop: Vec<String>,
+    /// Close an idle bench's Chromium when the bench's anonymous memory passes this many MiB
+    /// (leaky renderer on a standby tab). `None` disables it.
+    pub browser_recycle_mib: Option<u64>,
     /// Heavy GPU/3D queue settings.
     pub heavy_slots: usize,
     pub vram_min_free_mib: u64,
@@ -74,6 +84,9 @@ impl Default for BenchConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_IDLE_SECONDS),
+            stop_idle_seconds: None,
+            never_stop: Vec::new(),
+            browser_recycle_mib: None,
             heavy_slots: env::var("AGENT_BENCH_VAGAS_PESADAS")
                 .ok()
                 .and_then(|v| v.parse().ok())

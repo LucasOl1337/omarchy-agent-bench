@@ -1044,6 +1044,12 @@ pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {
 }
 
 pub fn stop(paths: &Paths, name: &str, preserve_profile: bool) -> Result<()> {
+    stop_inner(paths, name, preserve_profile, true)
+}
+
+/// `notify_views = false` when called from inside the views supervisor itself: its own RPC
+/// socket is served by the same loop, so a refresh request would only block until timeout.
+fn stop_inner(paths: &Paths, name: &str, preserve_profile: bool, notify_views: bool) -> Result<()> {
     let name = validate_name(name)?;
     let rt = paths.bench_runtime(&name);
     let marker = rt.join("preserve-profile-on-stop");
@@ -1064,7 +1070,9 @@ pub fn stop(paths: &Paths, name: &str, preserve_profile: bool) -> Result<()> {
     if !status.success() {
         bail!("systemctl stop {service} falhou ({status})");
     }
-    let _ = views_rpc(paths, "refresh", "");
+    if notify_views {
+        let _ = views_rpc(paths, "refresh", "");
+    }
     Ok(())
 }
 
@@ -1832,10 +1840,84 @@ fn recent_sanitized_errors(paths: &Paths, name: &str, max: usize) -> Vec<Value> 
     }
 }
 
+/// Benches whose whole session may stop for inactivity: never `cofre`, `always_open` or `never_stop`.
+pub fn may_stop_when_idle(cfg: &BenchConfig, name: &str) -> bool {
+    name != VAULT
+        && name != "padrao"
+        && !cfg.always_open.iter().any(|n| n == name)
+        && !cfg.never_stop.iter().any(|n| n == name)
+}
+
+/// Established TCP connections to the bench's CDP port (a Playwright/CDP client still attached).
+/// Reads `/proc/net/tcp{,6}` directly; returns 0 when the port is unknown.
+pub fn cdp_clients(paths: &Paths, name: &str) -> usize {
+    let Some(port) = fs::read_to_string(paths.bench_runtime(name).join("session.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| cdp_port_from_info(&v).ok())
+    else {
+        return 0;
+    };
+    ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .map(|text| count_established_to(&text, port))
+        .sum()
+}
+
+/// Count ESTABLISHED (`01`) rows whose remote port is `port` in a `/proc/net/tcp` table.
+pub fn count_established_to(table: &str, port: u16) -> usize {
+    table
+        .lines()
+        .skip(1)
+        .filter(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.len() > 3
+                && cols[3] == "01"
+                && cols[2]
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| u16::from_str_radix(p, 16).ok())
+                    == Some(port)
+        })
+        .count()
+}
+
+/// Anonymous memory (MiB) of the bench's systemd unit, read from cgroup v2.
+fn bench_anon_mib(name: &str) -> Option<u64> {
+    let cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let own = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
+    // The supervisor lives in .../app.slice/agent-bench-views.service; benches are siblings in the slice.
+    let app = own.rsplit_once("/app.slice/")?.0;
+    let unit = format!(
+        "/sys/fs/cgroup{app}/app.slice/app-agent\\x2dbench.slice/{}/memory.stat",
+        bench_service(name).ok()?
+    );
+    let stat = fs::read_to_string(unit).ok()?;
+    stat.lines()
+        .find_map(|l| l.strip_prefix("anon "))
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|b| b / 1_048_576)
+}
+
 pub fn should_reap(paths: &Paths, cfg: &BenchConfig, name: &str) -> bool {
     if name == VAULT || cfg.always_open.iter().any(|n| n == name) {
         return false;
     }
+    idle_and_free(paths, name, cfg.idle_seconds)
+}
+
+/// Whole-session stop (Xvnc + service) for a persistent bench idle beyond `stop_idle_seconds`.
+/// `viewer_open` means a Station viewer is still shown (focused or human mode): never stop then.
+pub fn should_stop_idle(paths: &Paths, cfg: &BenchConfig, name: &str, viewer_open: bool) -> bool {
+    let Some(limit) = cfg.stop_idle_seconds else {
+        return false;
+    };
+    may_stop_when_idle(cfg, name) && !viewer_open && idle_and_free(paths, name, limit.max(cfg.idle_seconds))
+}
+
+/// Shared idle gate: no human control/coop, no input lease, no recent action, no pending
+/// checkpoint, no heavy-queue slot and no CDP client attached.
+fn idle_and_free(paths: &Paths, name: &str, idle_secs: u64) -> bool {
     let rt = paths.bench_runtime(name);
     if rt.join("human-control").exists() || rt.join("human-coop").exists() {
         return false;
@@ -1846,7 +1928,7 @@ pub fn should_reap(paths: &Paths, cfg: &BenchConfig, name: &str) -> bool {
     let Some(seen) = last_activity(paths, name) else {
         return false;
     };
-    if unix_now() - seen < cfg.idle_seconds as f64 {
+    if unix_now() - seen < idle_secs as f64 {
         return false;
     }
     if !crate::web::pending_checkpoints(paths, name).is_empty() {
@@ -1855,14 +1937,20 @@ pub fn should_reap(paths: &Paths, cfg: &BenchConfig, name: &str) -> bool {
     if fila::is_heavy_active(paths, name) {
         return false;
     }
-    true
+    cdp_clients(paths, name) == 0
 }
 
-pub fn reap_idle(paths: &Paths, cfg: &BenchConfig) -> Vec<String> {
+/// Seconds a bench must be quiet before a leaking Chromium is recycled.
+pub const RECYCLE_QUIET_SECS: u64 = 120;
+
+/// Reaper run by `agent-bench views` every minute (and `agent-bench reap`).
+/// `open_viewers` lists benches whose Station viewer is currently shown.
+pub fn reap_idle(paths: &Paths, cfg: &BenchConfig, open_viewers: &[String]) -> Vec<String> {
     let mut stopped = Vec::new();
     let Ok(rd) = fs::read_dir(&paths.runtime_dir) else {
         return stopped;
     };
+    let catalog = ProfileCatalog::load(paths);
     for entry in rd.flatten() {
         if !entry.path().join("control.sock").exists() {
             continue;
@@ -1870,10 +1958,29 @@ pub fn reap_idle(paths: &Paths, cfg: &BenchConfig) -> Vec<String> {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if !should_reap(paths, cfg, &name) {
+        if validate_name(&name).is_err() {
             continue;
         }
-        let catalog = ProfileCatalog::load(paths);
+        let viewer_open = open_viewers.iter().any(|n| n == &name);
+        if catalog.is_persistent(&name) && should_stop_idle(paths, cfg, &name, viewer_open) {
+            // Profile stays on disk; `ensure`, `cdp` and `agent-bench-web` start it again.
+            if stop_inner(paths, &name, true, false).is_ok() {
+                stopped.push(format!("{name}(parada)"));
+            }
+            continue;
+        }
+        if !should_reap(paths, cfg, &name) {
+            if let Some(limit) = cfg.browser_recycle_mib
+                && may_stop_when_idle(cfg, &name)
+                && bench_anon_mib(&name).is_some_and(|mib| mib >= limit)
+                && idle_and_free(paths, &name, RECYCLE_QUIET_SECS)
+                && let Ok(res) = close_browser(paths, &name)
+                && res.get("closed").and_then(|v| v.as_bool()).unwrap_or(false)
+            {
+                stopped.push(format!("{name}(chromium>{limit}MiB)"));
+            }
+            continue;
+        }
         // Persistent profiles only close Chromium and stay ready; disposable benches stop completely.
         if catalog.is_persistent(&name) {
             if let Ok(res) = close_browser(paths, &name)
@@ -1881,9 +1988,47 @@ pub fn reap_idle(paths: &Paths, cfg: &BenchConfig) -> Vec<String> {
             {
                 stopped.push(format!("{name}(chromium)"));
             }
-        } else if stop(paths, &name, false).is_ok() {
+        } else if stop_inner(paths, &name, false, false).is_ok() {
             stopped.push(name);
         }
     }
     stopped
+}
+
+/// Read-only view of the reaper's decision for each live bench (`agent-bench reap`).
+pub fn reap_report(paths: &Paths, cfg: &BenchConfig, open_viewers: &[String]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(&paths.runtime_dir) else {
+        return out;
+    };
+    let catalog = ProfileCatalog::load(paths);
+    let mut names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().join("control.sock").exists())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| validate_name(n).is_ok())
+        .collect();
+    names.sort();
+    for name in names {
+        let viewer_open = open_viewers.iter().any(|n| n == &name);
+        let idle = last_activity(paths, &name).map(|ts| (unix_now() - ts).max(0.0) as u64);
+        let decision = if catalog.is_persistent(&name) && should_stop_idle(paths, cfg, &name, viewer_open) {
+            "parar"
+        } else if should_reap(paths, cfg, &name) {
+            if catalog.is_persistent(&name) { "fechar_chromium" } else { "parar" }
+        } else {
+            "manter"
+        };
+        out.push(json!({
+            "name": name,
+            "decision": decision,
+            "idle_seconds": idle,
+            "may_stop": may_stop_when_idle(cfg, &name),
+            "viewer_open": viewer_open,
+            "cdp_clients": cdp_clients(paths, &name),
+            "pending": crate::web::pending_checkpoints(paths, &name).len(),
+            "anon_mib": bench_anon_mib(&name),
+        }));
+    }
+    out
 }

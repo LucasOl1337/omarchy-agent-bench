@@ -1305,11 +1305,17 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                 s.publish_bar();
             }
             _ = reap_tick.tick() => {
-                let (paths_c, cfg_c) = {
+                let (paths_c, cfg_c, open_viewers) = {
                     let s = sup.lock().unwrap();
-                    (s.paths.clone(), s.cfg.clone())
+                    let open: Vec<String> = s
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.viewer_pid.is_some() && !e.parked)
+                        .map(|(n, _)| n.clone())
+                        .collect();
+                    (s.paths.clone(), s.cfg.clone(), open)
                 };
-                let stopped = bench::reap_idle(&paths_c, &cfg_c);
+                let stopped = bench::reap_idle(&paths_c, &cfg_c, &open_viewers);
                 if !stopped.is_empty() {
                     eprintln!("agent-bench-views reap: {}", stopped.join(","));
                 }

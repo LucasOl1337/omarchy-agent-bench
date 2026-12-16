@@ -589,3 +589,72 @@ dailywork-campanhas = 7
     assert_eq!(cfg.station_monitors["7"], vec!["HDMI-A-1".to_string()]);
     assert_eq!(cfg.always_open, vec!["dailywork-campanhas".to_string()]);
 }
+
+#[test]
+fn idle_stop_never_touches_shared_or_always_open_benches() {
+    let cfg: BenchConfig = toml::from_str(
+        r#"
+always_open = ["dailywork-netally"]
+never_stop = ["dailywork-campanhas"]
+stop_idle_seconds = 1800
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.stop_idle_seconds, Some(1800));
+    assert!(!crate::bench::may_stop_when_idle(&cfg, "cofre"));
+    assert!(!crate::bench::may_stop_when_idle(&cfg, "padrao"));
+    assert!(!crate::bench::may_stop_when_idle(&cfg, "dailywork-campanhas"));
+    assert!(!crate::bench::may_stop_when_idle(&cfg, "dailywork-netally"));
+    assert!(crate::bench::may_stop_when_idle(&cfg, "napassarela-shein"));
+    // Default config keeps the old behaviour: nothing stops completely.
+    let (root, paths) = temp_paths("stopidle");
+    let default_cfg = BenchConfig::default();
+    assert!(default_cfg.stop_idle_seconds.is_none());
+    assert!(!crate::bench::should_stop_idle(&paths, &default_cfg, "napassarela-shein", false));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn idle_stop_waits_for_activity_viewer_and_pending_work() {
+    let (root, paths) = temp_paths("stopgate");
+    let cfg = BenchConfig {
+        stop_idle_seconds: Some(1800),
+        ..Default::default()
+    };
+    let name = "napassarela-teste";
+    let rt = paths.bench_runtime(name);
+    fs::create_dir_all(&rt).unwrap();
+    let now = crate::config::unix_now();
+    fs::write(rt.join("last_activity"), format!("{}\n", now - 600.0)).unwrap();
+    assert!(!crate::bench::should_stop_idle(&paths, &cfg, name, false), "10 min de pausa não basta");
+    fs::write(rt.join("last_activity"), format!("{}\n", now - 3600.0)).unwrap();
+    assert!(crate::bench::should_stop_idle(&paths, &cfg, name, false));
+    assert!(!crate::bench::should_stop_idle(&paths, &cfg, name, true), "viewer aberto segura a bancada");
+    fs::write(rt.join("human-coop"), b"").unwrap();
+    assert!(!crate::bench::should_stop_idle(&paths, &cfg, name, false), "humano junto segura a bancada");
+    fs::remove_file(rt.join("human-coop")).unwrap();
+    let missions = paths.bench_state(name).join("web-missions");
+    fs::create_dir_all(&missions).unwrap();
+    fs::write(
+        missions.join("m.json"),
+        serde_json::to_vec(&json!({
+            "tabs": { "T1": { "checkpoint": { "reason": "r", "next_step": "n", "at": now - 60.0 } } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(!crate::bench::should_stop_idle(&paths, &cfg, name, false), "checkpoint pendente segura a bancada");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn counts_established_cdp_clients_from_proc_net_tcp() {
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:4A88 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1\n\
+   1: 0100007F:D5D2 0100007F:4A88 01 00000000:00000000 00:00000000 00000000  1000        0 2 1\n\
+   2: 0100007F:4A88 0100007F:D5D2 01 00000000:00000000 00:00000000 00000000  1000        0 3 1\n\
+   3: 0100007F:D5D4 0100007F:4A88 06 00000000:00000000 00:00000000 00000000  1000        0 4 1\n";
+    // 0x4A88 = 19080: one live client; the listener, the server side and TIME_WAIT do not count.
+    assert_eq!(crate::bench::count_established_to(table, 19080), 1);
+    assert_eq!(crate::bench::count_established_to(table, 19082), 0);
+}
