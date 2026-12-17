@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — 2026-12-17
+
+- Remote benches over SSH (`[remote_benches]`): route CLI, `agent-bench-web` and MCP calls to another machine with a persistent local CDP tunnel (`agent-bench-tunnel@NAME.service`), local-to-remote `fill-secret` via stdin, `cdp_allow_origins` loopback allowlist, `no_viewers = true` host mode and full docs (`docs/remote-benches.md`).
+- Idle reaper and memory hygiene: `stop_idle_seconds` stops idle persistent benches completely (profile kept on disk, restarts on demand), `never_stop` protects shared benches, `browser_recycle_mib` recycles quiet leaking Chromium instances, and `agent-bench reap [--apply]` reports each bench's decision.
+- Lighter Chromium in benches: cap renderer processes at 8 (was 24), disk cache at 64 MiB and V8 heap at 1 GiB, and disable background networking, component updates, sync and metrics pings.
+- Idle Station viewers close automatically (`parked`) while Xvnc stays ready, reopening immediately on `ensure`, `dock`, `peek` or human mode; single-monitor per-bench Station overrides via `[single_monitor_bench_stations]`.
+- Fixes: stale Chromium profile locks predating boot or referencing a reused PID no longer block launch; `agent-bench doctor` checks workspaces against the resolved named-bench layout; `install.sh` copies only changed bar plugin files to avoid unnecessary shell reloads.
+
 ## 2.1.0 — 2026-12-08
 
 - Station per bench (`[bench_stations]`) and reserved monitors per Station (`[station_monitors]`): benches on that Station only use the listed monitors and pack into the first one before spilling to the next. Used to keep the DailyWork bench alone on the left monitor of Station 7.
