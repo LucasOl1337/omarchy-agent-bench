@@ -732,3 +732,16 @@ fn cdp_allow_origins_only_accepts_explicit_loopback_origins() {
     assert_eq!(arg.as_deref(), Some("--remote-allow-origins=http://127.0.0.1:29100,http://localhost:29101"));
     assert_eq!(crate::bench::cdp_allow_origins_arg(&["*".into()]), None);
 }
+
+#[test]
+fn chromium_base_flags_enforces_memory_and_background_hygiene() {
+    let argv = crate::bench::chromium_base_flags(19082);
+    assert_eq!(argv[0], "chromium");
+    assert!(argv.contains(&"--remote-debugging-port=19082".to_string()));
+    assert!(argv.contains(&"--renderer-process-limit=8".to_string()));
+    assert!(argv.contains(&"--disk-cache-size=67108864".to_string()));
+    assert!(argv.contains(&"--js-flags=--max-old-space-size=1024".to_string()));
+    assert!(argv.contains(&"--disable-background-networking".to_string()));
+    assert!(argv.contains(&"--disable-component-update".to_string()));
+    assert!(argv.contains(&"--disable-sync".to_string()));
+}

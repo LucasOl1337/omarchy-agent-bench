@@ -1531,6 +1531,27 @@ fn extension_args(paths: &Paths, state: &Path) -> Vec<String> {
     ]
 }
 
+pub(crate) fn chromium_base_flags(port: u16) -> Vec<String> {
+    vec![
+        "chromium".into(),
+        "--ozone-platform=x11".into(),
+        "--ozone-platform-hint=x11".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        format!("--remote-debugging-port={port}"),
+        "--renderer-process-limit=8".into(),
+        "--hide-crash-restore-bubble".into(),
+        "--disable-background-networking".into(),
+        "--disable-component-update".into(),
+        "--disable-sync".into(),
+        "--metrics-recording-only".into(),
+        "--no-pings".into(),
+        "--disable-default-apps".into(),
+        "--disk-cache-size=67108864".into(),
+        "--js-flags=--max-old-space-size=1024".into(),
+    ]
+}
+
 pub fn open_browser(
     paths: &Paths,
     name: &str,
@@ -1559,16 +1580,7 @@ pub fn open_browser(
             bail!("Chromium da bancada está aberto sem CDP. Preserve a sessão.");
         }
         let _ = fs::remove_file(profile.join("DevToolsActivePort"));
-        let mut argv: Vec<String> = vec![
-            "chromium".into(),
-            "--ozone-platform=x11".into(),
-            "--ozone-platform-hint=x11".into(),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            format!("--remote-debugging-port={port}"),
-            "--renderer-process-limit=24".into(),
-            "--hide-crash-restore-bubble".into(),
-        ];
+        let mut argv: Vec<String> = chromium_base_flags(port);
         if let Some(scale) = info.get("browser_scale").and_then(|v| v.as_str()) {
             argv.push(format!("--force-device-scale-factor={scale}"));
         }
