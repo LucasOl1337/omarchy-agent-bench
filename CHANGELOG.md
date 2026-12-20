@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.2 — 2026-12-20
+
+- Keep Station viewers open only for benches with real visible work (non-standby Chromium pages or non-Chromium X11 apps/games) or explicit human open/control (`visit`, `peek`, `collaborate`, `dock`). Empty desktops and `standby.html`-only benches stay parked while Xvnc/Chromium remain warm in the background, including `always_open` benches.
+- Replace forced viewer reopening on agent `ensure`/`acquire_control` with truth-based `sync` (and trigger immediate `sync` after `agent-bench-web` `open`/`navigate`/`close`/`finish`/`batch`, `launch`, and `browser`).
+- Stop internal viewport `resize` and auto-resume `human-input: false` housekeeping from resetting a bench's `last_activity` clock, stop focus auto-coop from extending a 180s viewer hold, exclude parked benches from monitor slot balancing, and expose `engine_version` in `bar.json`.
+
 ## 2.2.1 — 2026-12-20
 
 - Shut down Xvnc gracefully and reclaim abandoned display reservations when opening a new desktop. Live, ambiguous and foreign reservations are preserved.

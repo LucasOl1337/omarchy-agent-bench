@@ -23,6 +23,36 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
 const LEAVE_GRACE_SECS: f64 = 1.2;
+const HUMAN_OPEN_GRACE_SECS: u64 = 60;
+
+/// Inputs to decide whether a bench's TigerVNC viewer window should be open in the Station.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ViewerNeed {
+    pub no_viewers: bool,
+    pub peeked: bool,
+    pub human_or_coop: bool,
+    pub human_opened_recently: bool,
+    pub has_visible_work: bool,
+    pub has_pending_checkpoint: bool,
+    pub heavy_active: bool,
+    pub cdp_clients: usize,
+    pub recent_activity: bool,
+}
+
+/// Pure decision helper: show a Station viewer only when the human asked for it or when the
+/// bench actually has visible work on screen (never for empty blue desktops or `standby.html`).
+pub fn should_show_viewer(n: &ViewerNeed) -> bool {
+    if n.no_viewers {
+        return false;
+    }
+    if n.peeked || n.human_or_coop || n.human_opened_recently {
+        return true;
+    }
+    if !n.has_visible_work {
+        return false;
+    }
+    n.has_pending_checkpoint || n.heavy_active || n.cdp_clients > 0 || n.recent_activity
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewEntry {
@@ -170,7 +200,7 @@ struct Supervisor {
     retry_at: HashMap<String, Instant>,
     departed_since: HashMap<String, Instant>,
     applied_geometry: HashMap<String, (u32, u32)>,
-    reopened_at: HashMap<String, Instant>,
+    human_opened_at: HashMap<String, Instant>,
     last_bar_json: String,
     last_gc: Instant,
 }
@@ -239,7 +269,7 @@ impl Supervisor {
             retry_at: HashMap::new(),
             departed_since: HashMap::new(),
             applied_geometry: HashMap::new(),
-            reopened_at: HashMap::new(),
+            human_opened_at: HashMap::new(),
             last_bar_json: String::new(),
             last_gc: Instant::now(),
         }
@@ -271,12 +301,15 @@ impl Supervisor {
     /// Pick best workspace slot for a bench on its assigned Station (default Station 9,
     /// or per-bench override like `dailywork-campanhas = 7`), distributing proportionally
     /// across available monitors and respecting non-viewer apps already on that Station.
+    /// Only visible (unparked) viewers count toward monitor occupancy.
     fn pick_slot(&self, name: &str) -> (i32, Option<String>) {
         let bench_layout = self.layout_for_bench(name);
         let areas = self.compute_monitor_areas(&bench_layout);
         let mut counts = self.non_viewer_counts(&bench_layout);
         for (other_name, entry) in &self.entries {
             if other_name != name
+                && !entry.parked
+                && entry.viewer_pid.is_some()
                 && let Some(c) = counts.get_mut(&entry.workspace)
             {
                 *c += 1;
@@ -286,18 +319,44 @@ impl Supervisor {
         (chosen, bench_layout.workspace_monitors.get(&chosen).cloned())
     }
 
-    /// Rebalance viewers across each Station's monitors:
+    /// Rebalance visible viewers across each Station's monitors:
     /// - Moves any viewer currently outside its assigned Station (e.g. legacy 28-30 or Station 7 override).
     /// - Rebalances monitors within each Station when counts deviate from the area-proportional ideal
     ///   (e.g. a monitor became empty after a bench closed, or `cofre` isn't on the ultrawide).
     /// - Never moves viewers that are currently `peeked` or under active human/coop control.
+    /// - Parked benches do not occupy visible monitor slots, though their home workspace stays valid.
     fn rebalance_viewers(&mut self) -> Value {
         let mut moved = Vec::new();
-        let all_clients = hypr::clients().unwrap_or_default();
+        let mut registry_dirty = false;
 
-        // Group active benches by their resolved Station key (Some(station_num) or None for Classic).
+        // Keep parked benches' home workspace aligned with current Station layout without Hyprland IPC.
+        let parked_names: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.parked || e.viewer_pid.is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in parked_names {
+            let bl = self.layout_for_bench(&name);
+            if let Some(e) = self.entries.get_mut(&name) {
+                if !bl.contains(e.workspace) {
+                    e.workspace = bl.vault_workspace;
+                    registry_dirty = true;
+                }
+                let expected_mon = bl.workspace_monitors.get(&e.workspace).cloned();
+                if e.monitor != expected_mon {
+                    e.monitor = expected_mon;
+                    registry_dirty = true;
+                }
+            }
+        }
+
+        // Group ONLY visible (unparked, live viewer) benches by their resolved Station key.
         let mut groups: BTreeMap<Option<u32>, (WorkspaceLayout, Vec<String>)> = BTreeMap::new();
-        for name in self.entries.keys() {
+        for (name, entry) in &self.entries {
+            if entry.parked || entry.viewer_pid.is_none() {
+                continue;
+            }
             let bl = self.layout_for_bench(name);
             let key = bl.station;
             groups
@@ -307,7 +366,15 @@ impl Supervisor {
                 .push(name.clone());
         }
 
-        let mut registry_dirty = false;
+        if groups.is_empty() {
+            if registry_dirty {
+                self.save_registry();
+                self.publish_bar();
+            }
+            return json!({ "ok": true, "moved": moved });
+        }
+
+        let all_clients = hypr::clients().unwrap_or_default();
 
         for (_station_key, (group_layout, names)) in groups {
             let areas = self.compute_monitor_areas(&group_layout);
@@ -514,40 +581,76 @@ impl Supervisor {
         let _ = atomic_write_private(&self.paths.view_workspaces_tsv(), tsv.as_bytes());
     }
 
-    /// A Station só mostra bancada em uso: sem missão viva ou parada além de `idle_seconds`, o
-    /// Vncviewer fecha e o Xvnc (com o Chromium) segue pronto. Lucas, 12/12/2026: nove janelas
-    /// "aguardando missão" poluíam o alternador de janelas.
+    /// A Station só mostra bancada que está de fato sendo usada (página real no Chromium, app/jogo
+    /// aberto no X11, ou aberta explicitamente pelo humano). Bancada vazia ou só na tela azul de
+    /// standby fica recolhida (`parked`) enquanto Xvnc/Chromium seguem prontos em segundo plano.
     fn wants_viewer(&self, name: &str) -> bool {
         if self.cfg.no_viewers {
             return false;
         }
-        if self.cfg.always_open.iter().any(|n| n == name) {
-            return true;
-        }
-        if mode_of(&self.paths, name).0 != ControlMode::Agente {
-            return true;
-        }
-        // Aberta de propósito (ensure, dock, peek): a missão ainda pode estar nascendo.
-        if self
-            .reopened_at
+        let peeked = self
+            .entries
             .get(name)
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(180))
-        {
+            .is_some_and(|e| e.peeked_workspace.is_some());
+        let human_or_coop = mode_of(&self.paths, name).0 != ControlMode::Agente;
+        let human_opened_recently = self
+            .human_opened_at
+            .get(name)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(HUMAN_OPEN_GRACE_SECS));
+        if peeked || human_or_coop || human_opened_recently {
             return true;
         }
-        let recent = last_activity(&self.paths, name)
-            .is_some_and(|ts| unix_now() - ts < self.cfg.idle_seconds as f64);
-        recent && !crate::web::live_mission_summaries(&self.paths, name).is_empty()
+        let has_visible_work = bench::has_visible_work(&self.paths, name);
+        if !has_visible_work {
+            return false;
+        }
+        let need = ViewerNeed {
+            no_viewers: false,
+            peeked: false,
+            human_or_coop: false,
+            human_opened_recently: false,
+            has_visible_work: true,
+            has_pending_checkpoint: !crate::web::pending_checkpoints(&self.paths, name).is_empty(),
+            heavy_active: fila::is_heavy_active(&self.paths, name),
+            cdp_clients: bench::cdp_clients(&self.paths, name),
+            recent_activity: last_activity(&self.paths, name)
+                .is_some_and(|ts| unix_now() - ts < self.cfg.idle_seconds as f64),
+        };
+        should_show_viewer(&need)
+    }
+
+    fn register_entry(&mut self, name: &str) {
+        if self.entries.contains_key(name) {
+            return;
+        }
+        let (ws, mon) = self.pick_slot(name);
+        self.entries.insert(
+            name.to_string(),
+            ViewEntry {
+                workspace: ws,
+                monitor: mon,
+                viewer_pid: None,
+                launched: true,
+                last_exit_code: None,
+                peeked_workspace: None,
+                parked: true,
+            },
+        );
+        self.save_registry();
+        self.publish_bar();
     }
 
     /// Fecha o viewer de uma bancada ociosa sem tocar no Xvnc. Fica `parked` até voltar a ter
-    /// uso; uma ação explícita (ensure, dock, peek, modo humano) reabre na hora. Nunca fecha a
-    /// janela que o humano está olhando.
+    /// uso real na tela; uma ação explícita do humano (visit, dock, peek, modo humano) reabre na
+    /// hora. Nunca fecha a janela que o humano está olhando.
     fn park_viewer(&mut self, name: &str, focused_pid: i32) {
         let Some(entry) = self.entries.get(name) else {
             return;
         };
-        if entry.parked || entry.viewer_pid.is_some_and(|p| p as i32 == focused_pid) {
+        if entry.viewer_pid.is_some_and(|p| p as i32 == focused_pid) {
+            return;
+        }
+        if entry.parked && entry.viewer_pid.is_none() && !self.processes.contains_key(name) {
             return;
         }
         if let Some(mut child) = self.processes.remove(name) {
@@ -563,6 +666,7 @@ impl Supervisor {
             e.launched = true;
             e.parked = true;
         }
+        self.human_opened_at.remove(name);
         self.applied_geometry.remove(name);
         self.save_registry();
     }
@@ -584,21 +688,74 @@ impl Supervisor {
         bench_rpc(&self.paths, name, &json!({ "action": "status" }), 2)
     }
 
-    fn ensure_viewer(&mut self, name: &str, reopen: bool) -> Result<Value> {
+    /// Sync a bench's viewer with whether it actually has visible work on screen.
+    /// Used by agent paths (`ensure`, `acquire_control`, `agent-bench-web`, `launch`) so idle
+    /// benches stay parked without flashing blue windows, while real work opens immediately.
+    fn sync_bench(&mut self, name: &str) -> Result<Value> {
         let name = validate_name(name)?;
         if self.cfg.no_viewers {
-            // Host only serves benches to another PC: no window on this user's screen.
             let _ = self.live_bench(&name)?;
             return Ok(json!({ "name": name, "viewer": false, "no_viewers": true }));
         }
-        if reopen {
-            self.reopened_at.insert(name.clone(), Instant::now());
+        if !self.entries.contains_key(&name) {
+            let _ = self.live_bench(&name)?;
+            self.register_entry(&name);
+        }
+        if self.wants_viewer(&name) {
+            let bench_layout = self.layout_for_bench(&name);
+            if let Some(child) = self.processes.get_mut(&name)
+                && matches!(child.try_wait(), Ok(None))
+                && let Some(e) = self.entries.get(&name)
+                && !e.parked
+                && e.viewer_pid.is_some()
+                && e.peeked_workspace.is_none()
+                && bench_layout.contains(e.workspace)
+            {
+                self.publish_bar();
+                return self.entry_reply(&name);
+            }
             if let Some(e) = self.entries.get_mut(&name)
                 && e.parked
             {
                 e.parked = false;
                 e.launched = false;
             }
+            let reply = self.ensure_viewer(&name, false, false)?;
+            self.rebalance_viewers();
+            self.publish_bar();
+            Ok(reply)
+        } else {
+            let already_parked = self
+                .entries
+                .get(&name)
+                .is_some_and(|e| e.parked && e.viewer_pid.is_none())
+                && !self.processes.contains_key(&name);
+            if !already_parked {
+                let focused = hypr::active_window().map(|w| w.pid).unwrap_or(0);
+                self.park_viewer(&name, focused);
+                self.rebalance_viewers();
+            }
+            self.publish_bar();
+            self.entry_reply(&name)
+        }
+    }
+
+    fn ensure_viewer(&mut self, name: &str, reopen: bool, mark_human_open: bool) -> Result<Value> {
+        let name = validate_name(name)?;
+        if self.cfg.no_viewers {
+            // Host only serves benches to another PC: no window on this user's screen.
+            let _ = self.live_bench(&name)?;
+            return Ok(json!({ "name": name, "viewer": false, "no_viewers": true }));
+        }
+        if mark_human_open {
+            self.human_opened_at.insert(name.clone(), Instant::now());
+        }
+        if reopen
+            && let Some(e) = self.entries.get_mut(&name)
+            && e.parked
+        {
+            e.parked = false;
+            e.launched = false;
         }
         let bench_layout = self.layout_for_bench(&name);
         if let Some(child) = self.processes.get_mut(&name)
@@ -734,7 +891,11 @@ impl Supervisor {
     /// When a bench resizes, triggers background window re-tiling so Chromium windows immediately fill
     /// the updated canvas.
     fn fit_viewers_geometry(&mut self) -> Value {
-        if self.entries.is_empty() {
+        if !self
+            .entries
+            .values()
+            .any(|e| !e.parked && e.viewer_pid.is_some())
+        {
             return json!({ "ok": true, "resized": [], "errors": [] });
         }
         let all_clients = match hypr::clients() {
@@ -812,7 +973,7 @@ impl Supervisor {
         {
             return self.entry_reply(name);
         }
-        let reply = self.ensure_viewer(name, true)?;
+        let reply = self.ensure_viewer(name, true, true)?;
         if self.cfg.no_viewers {
             return Ok(reply);
         }
@@ -826,7 +987,12 @@ impl Supervisor {
         Ok(reply)
     }
 
-    fn set_human_mode(&mut self, name: &str, mode: ControlMode) -> Result<Value> {
+    fn set_human_mode(
+        &mut self,
+        name: &str,
+        mode: ControlMode,
+        explicit_human: bool,
+    ) -> Result<Value> {
         let _ = self.live_bench(name)?;
         let rt = self.paths.bench_runtime(name);
         let hold = rt.join("human-control");
@@ -839,7 +1005,7 @@ impl Supervisor {
                         "Há uma operação em andamento nesta bancada. Tente assumir novamente ao terminar."
                     );
                 };
-                self.ensure_viewer(name, true)?;
+                self.ensure_viewer(name, true, explicit_human)?;
                 let _ = fs::write(&hold, b"");
                 let _ = fs::remove_file(&coop);
                 if let Err(err) = bench_rpc(
@@ -856,7 +1022,9 @@ impl Supervisor {
                 if hold.exists() {
                     return self.entry_reply(name);
                 }
-                self.ensure_viewer(name, true)?;
+                if explicit_human {
+                    self.ensure_viewer(name, true, true)?;
+                }
                 let _ = fs::write(&coop, b"");
                 if let Err(err) = bench_rpc(
                     &self.paths,
@@ -877,13 +1045,14 @@ impl Supervisor {
                 );
                 let _ = fs::remove_file(&hold);
                 let _ = fs::remove_file(&coop);
+                self.human_opened_at.remove(name);
             }
         }
         self.publish_bar();
         self.entry_reply(name)
     }
 
-    /// Event-driven auto-coop on focus inside Station 8:
+    /// Event-driven auto-coop on focus inside Station:
     /// focusing a bench viewer enables `coop` only on that viewer and returns other coop benches to `agente`.
     fn on_active_window_changed(&mut self, address: &str) {
         if self.entries.is_empty() {
@@ -909,10 +1078,10 @@ impl Supervisor {
             let is_coop = rt.join("human-coop").exists();
             if focused_bench.as_deref() == Some(name.as_str()) {
                 if !is_paused && !is_coop {
-                    let _ = self.set_human_mode(&name, ControlMode::Coop);
+                    let _ = self.set_human_mode(&name, ControlMode::Coop, false);
                 }
             } else if is_coop && !is_paused {
-                let _ = self.set_human_mode(&name, ControlMode::Agente);
+                let _ = self.set_human_mode(&name, ControlMode::Agente, false);
             }
         }
     }
@@ -936,6 +1105,7 @@ impl Supervisor {
             return;
         };
         let now = Instant::now();
+        let mut parked_any = false;
         for name in active_human {
             let ws = self.entries[&name]
                 .peeked_workspace
@@ -946,17 +1116,25 @@ impl Supervisor {
             }
             let since = *self.departed_since.entry(name.clone()).or_insert(now);
             if now.duration_since(since).as_secs_f64() >= LEAVE_GRACE_SECS {
-                let _ = self.set_human_mode(&name, ControlMode::Agente);
+                let _ = self.set_human_mode(&name, ControlMode::Agente, false);
                 self.departed_since.remove(&name);
+                if !self.wants_viewer(&name) {
+                    self.park_viewer(&name, 0);
+                    parked_any = true;
+                }
                 eprintln!("agent-bench-views auto-resume: {name}");
             }
+        }
+        if parked_any {
+            self.rebalance_viewers();
+            self.publish_bar();
         }
     }
 
     /// Pull a bench viewer temporarily to the user's current workspace (`peek`), or return it to Station 8.
     fn toggle_peek(&mut self, name: &str) -> Result<Value> {
         let name = validate_name(name)?;
-        self.ensure_viewer(&name, true)?;
+        self.ensure_viewer(&name, true, true)?;
         if self.cfg.no_viewers {
             bail!("Esta máquina só hospeda bancadas (no_viewers): sem viewer para espiar.");
         }
@@ -968,6 +1146,14 @@ impl Supervisor {
             let home_ws = self.entries[&name].workspace;
             hypr::move_window_silent(&win.address, home_ws)?;
             self.entries.get_mut(&name).unwrap().peeked_workspace = None;
+            self.human_opened_at.remove(&name);
+            if mode_of(&self.paths, &name).0 == ControlMode::Coop {
+                let _ = self.set_human_mode(&name, ControlMode::Agente, false);
+            }
+            if !self.wants_viewer(&name) {
+                self.park_viewer(&name, 0);
+                self.rebalance_viewers();
+            }
             self.save_registry();
             self.publish_bar();
             Ok(json!({ "name": name, "peeked": false, "workspace": home_ws }))
@@ -978,7 +1164,7 @@ impl Supervisor {
             let _ = hypr::focus_window(&win.address);
             self.entries.get_mut(&name).unwrap().peeked_workspace = Some(current_ws);
             self.save_registry();
-            let _ = self.set_human_mode(&name, ControlMode::Coop);
+            let _ = self.set_human_mode(&name, ControlMode::Coop, true);
             Ok(json!({ "name": name, "peeked": true, "workspace": current_ws }))
         }
     }
@@ -998,8 +1184,9 @@ impl Supervisor {
             }
         }
         alive.sort();
-        let focused = hypr::active_window().map(|w| w.pid).unwrap_or(0);
+        let mut focused_cache: Option<i32> = None;
         for name in &alive {
+            self.register_entry(name);
             if self.wants_viewer(name) {
                 if let Some(e) = self.entries.get_mut(name)
                     && e.parked
@@ -1007,9 +1194,18 @@ impl Supervisor {
                     e.parked = false;
                     e.launched = false;
                 }
-                let _ = self.ensure_viewer(name, false);
+                let _ = self.ensure_viewer(name, false, false);
             } else {
-                self.park_viewer(name, focused);
+                let needs_close = self
+                    .entries
+                    .get(name)
+                    .is_some_and(|e| !e.parked || e.viewer_pid.is_some())
+                    || self.processes.contains_key(name);
+                if needs_close {
+                    let focused = *focused_cache
+                        .get_or_insert_with(|| hypr::active_window().map(|w| w.pid).unwrap_or(0));
+                    self.park_viewer(name, focused);
+                }
             }
         }
         let dead: Vec<String> = self
@@ -1025,6 +1221,7 @@ impl Supervisor {
             }
             self.entries.remove(&name);
             self.departed_since.remove(&name);
+            self.human_opened_at.remove(&name);
             self.applied_geometry.remove(&name);
             self.save_registry();
         }
@@ -1084,6 +1281,8 @@ impl Supervisor {
                     "station": bench_station,
                     "monitor": entry.monitor,
                     "peeked": entry.peeked_workspace.is_some(),
+                    "parked": entry.parked,
+                    "viewer_open": !entry.parked && entry.viewer_pid.is_some(),
                     "owner": owner,
                     "kind": kind,
                     "profile_description": profile_desc,
@@ -1103,6 +1302,7 @@ impl Supervisor {
         let payload = json!({
             "updated": now,
             "engine": "rust",
+            "engine_version": crate::bench::ENGINE_VERSION,
             "station": self.layout.station,
             "workspaces": self.layout.workspaces,
             "idle_timeout_seconds": self.cfg.idle_seconds,
@@ -1180,17 +1380,18 @@ impl Supervisor {
         let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
         let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let res = match action {
-            "ensure" => self.ensure_viewer(name, true),
+            "ensure" => self.ensure_viewer(name, true, true),
+            "sync" => self.sync_bench(name),
             "dock" => self.dock(name),
             "collaborate" => self
                 .resolve_here(name)
-                .and_then(|n| self.set_human_mode(&n, ControlMode::Humano)),
+                .and_then(|n| self.set_human_mode(&n, ControlMode::Humano, true)),
             "coop" => self
                 .resolve_here(name)
-                .and_then(|n| self.set_human_mode(&n, ControlMode::Coop)),
+                .and_then(|n| self.set_human_mode(&n, ControlMode::Coop, true)),
             "resume" => self
                 .resolve_here(name)
-                .and_then(|n| self.set_human_mode(&n, ControlMode::Agente)),
+                .and_then(|n| self.set_human_mode(&n, ControlMode::Agente, true)),
             "toggle-control" => self.resolve_here(name).and_then(|n| {
                 let (cur, _) = mode_of(&self.paths, &n);
                 let next = if cur == ControlMode::Humano {
@@ -1198,7 +1399,7 @@ impl Supervisor {
                 } else {
                     ControlMode::Humano
                 };
-                self.set_human_mode(&n, next)
+                self.set_human_mode(&n, next, true)
             }),
             "peek" => self.toggle_peek(name),
             "status" => Ok(self
@@ -1295,10 +1496,10 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     // Low-frequency maintenance timers (zero 1s hyprctl polling!):
     // - departed grace check only when someone is actively in human/coop (2s)
-    // - bench scan + bar refresh every 15s (immediate on any RPC or Hyprland event)
+    // - bench scan + bar refresh every 5s (immediate on any RPC or Hyprland event)
     // - reaper + fila promotion + auto-gc every 60s
     let mut departed_tick = tokio::time::interval(Duration::from_secs(2));
-    let mut scan_tick = tokio::time::interval(Duration::from_secs(15));
+    let mut scan_tick = tokio::time::interval(Duration::from_secs(5));
     let mut reap_tick = tokio::time::interval(Duration::from_secs(60));
 
     loop {

@@ -459,7 +459,12 @@ async fn process_serve_req(
 ) -> Value {
     let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
     let bench_name = shared.lock().unwrap().name.clone();
-    if action != "status" && action != "ping" {
+    // Internal supervisor housekeeping (viewport resize, auto-resume disabling human input)
+    // must never reset a bench's idle timer.
+    let is_housekeeping = matches!(action, "status" | "ping" | "resize")
+        || (action == "human-input"
+            && !req.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false));
+    if !is_housekeeping {
         touch_activity(&paths, &bench_name);
     }
 
@@ -1433,6 +1438,158 @@ pub fn is_idle_url(url: &str) -> bool {
         || (trimmed.starts_with("file://") && trimmed.ends_with("/standby.html"))
 }
 
+/// Returns true if a CDP `/json/list` JSON array contains at least one real (non-idle) page tab.
+pub fn cdp_targets_have_active_page(targets: &Value) -> bool {
+    targets
+        .as_array()
+        .is_some_and(|arr| {
+            arr.iter().any(|t| {
+                t.get("type").and_then(|v| v.as_str()) == Some("page")
+                    && t.get("url")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|u| !is_idle_url(u))
+            })
+        })
+}
+
+/// Parse hex window IDs from `xprop -root _NET_CLIENT_LIST`.
+pub fn parse_xprop_client_list(output: &str) -> Vec<String> {
+    let Some((_, rhs)) = output.split_once('#') else {
+        return Vec::new();
+    };
+    rhs.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|tok| {
+            tok.starts_with("0x")
+                && u64::from_str_radix(tok.trim_start_matches("0x"), 16)
+                    .is_ok_and(|id| id != 0)
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Returns true if `xprop` output for a window belongs to Chromium/Chrome.
+pub fn is_chromium_wm_class(xprop_output: &str) -> bool {
+    xprop_output.lines().any(|line| {
+        if !line.starts_with("WM_CLASS(") {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        lower.contains("\"chromium")
+            || lower.contains("chromium\"")
+            || lower.contains("\"google-chrome")
+            || lower.contains("\"brave-browser")
+    })
+}
+
+/// Extract `_NET_WM_NAME` (or fallback `WM_NAME`) from `xprop -id` output.
+pub fn extract_xprop_title(xprop_output: &str) -> Option<String> {
+    for prefix in ["_NET_WM_NAME(", "WM_NAME("] {
+        for line in xprop_output.lines() {
+            if !line.starts_with(prefix) {
+                continue;
+            }
+            if let Some((_, rhs)) = line.split_once(" = ") {
+                let trimmed = rhs.trim();
+                let unquoted = trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(trimmed);
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if a Chromium window title represents the idle/standby placeholder screen.
+pub fn is_standby_window_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.starts_with("Bancada · ")
+        || t.starts_with("Bancada \\302\\267 ")
+        || matches!(
+            t,
+            "Chromium"
+                | "about:blank"
+                | "about:blank - Chromium"
+                | "New Tab - Chromium"
+                | "Nova guia - Chromium"
+                | "Untitled - Chromium"
+        )
+}
+
+/// Inspect the bench's actual X11 + Chromium surface to determine whether anything real
+/// (a non-standby web page or a non-Chromium GUI app/game) is currently shown on screen.
+/// Returns `false` for empty blue Openbox desktops and Chromium sitting only on `standby.html`.
+pub fn has_visible_work(paths: &Paths, name: &str) -> bool {
+    let Ok(sess) = read_session_json(paths, name) else {
+        return false;
+    };
+
+    // Fast path: check Chromium CDP `/json/list` over loopback (~0.3ms).
+    let mut cdp_all_idle = false;
+    if let Ok(port) = cdp_port_from_info(&sess)
+        && let Ok(targets) = http_local_get_json(port, "/json/list", "GET")
+    {
+        if cdp_targets_have_active_page(&targets) {
+            return true;
+        }
+        cdp_all_idle = true;
+    }
+
+    // Check X11 top-level windows inside the bench's Xvnc display.
+    let Some(disp) = sess.get("display").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let auth = paths.bench_runtime(name).join("Xauthority");
+    let Ok(root_out) = Command::new("xprop")
+        .args(["-root", "_NET_CLIENT_LIST"])
+        .env("DISPLAY", disp)
+        .env("XAUTHORITY", &auth)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !root_out.status.success() {
+        return false;
+    }
+    let window_ids = parse_xprop_client_list(&String::from_utf8_lossy(&root_out.stdout));
+    if window_ids.is_empty() {
+        return false;
+    }
+
+    for wid in window_ids {
+        let Ok(out) = Command::new("xprop")
+            .args(["-id", &wid, "WM_CLASS", "_NET_WM_NAME", "WM_NAME"])
+            .env("DISPLAY", disp)
+            .env("XAUTHORITY", &auth)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !is_chromium_wm_class(&text) {
+            // Non-Chromium app (game, Electron, Tauri, terminal, native GUI) is on screen!
+            return true;
+        }
+        if !cdp_all_idle
+            && extract_xprop_title(&text).is_some_and(|title| !is_standby_window_title(&title))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Generate a calm dark standby HTML page for a bench (matching Openbox `#101b29` / Omarchy dark theme)
 /// so idle benches never blind the user with a bright white `about:blank` window.
 pub fn ensure_standby_page(paths: &Paths, name: &str) -> Result<String> {
@@ -1697,13 +1854,13 @@ pub fn ensure(
         return crate::remote::ensure(paths, name, &host, with_browser, url);
     }
     let info = start(paths, name, owner)?;
-    let view = views_rpc(paths, "ensure", name).unwrap_or_else(|_| json!({}));
     let cdp = if with_browser || url.is_some() {
         let urls: Vec<String> = url.into_iter().map(str::to_string).collect();
         open_browser(paths, name, &info, &urls)?
     } else {
         browser_snapshot(paths, name)
     };
+    let view = views_rpc(paths, "sync", name).unwrap_or_else(|_| json!({}));
     let owner_rec = load_owner(paths, name);
     let mut out = info.as_object().cloned().unwrap_or_default();
     if let Some(vmap) = view.as_object() {

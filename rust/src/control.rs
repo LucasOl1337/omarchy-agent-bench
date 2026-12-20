@@ -192,7 +192,7 @@ pub fn acquire_control(paths: &Paths, name: &str) -> Result<FileLock> {
         );
     }
     touch_activity(paths, name);
-    let _ = views_rpc(paths, "dock", name)?;
+    let _ = views_rpc(paths, "sync", name)?;
     Ok(lock)
 }
 

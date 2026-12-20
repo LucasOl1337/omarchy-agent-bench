@@ -889,8 +889,11 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
         )
         .await;
     }
-    if matches!(raw_action.as_str(), "open" | "close" | "finish") {
-        let _ = crate::control::views_rpc(paths, "bar", "");
+    if matches!(
+        raw_action.as_str(),
+        "open" | "navigate" | "close" | "finish" | "batch"
+    ) {
+        let _ = crate::control::views_rpc(paths, "sync", &bench_name);
     }
     cdp.close().await;
 

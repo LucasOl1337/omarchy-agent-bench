@@ -506,6 +506,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             let name = normalize_name(&name)?;
             let info = bench::start(paths, &name, None)?;
             let snap = bench::open_browser(paths, &name, &info, &urls)?;
+            let _ = views_rpc(paths, "sync", &name);
             print_json(&serde_json::to_value(&snap)?);
             Ok(if snap.status == "conectado" { 0 } else { 1 })
         }
@@ -555,6 +556,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
                 }),
                 30,
             )?;
+            let _ = views_rpc(paths, "sync", &name);
             print_json(&res);
             Ok(0)
         }

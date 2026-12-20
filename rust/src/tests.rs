@@ -745,3 +745,126 @@ fn chromium_base_flags_enforces_memory_and_background_hygiene() {
     assert!(argv.contains(&"--disable-component-update".to_string()));
     assert!(argv.contains(&"--disable-sync".to_string()));
 }
+
+#[test]
+fn visible_work_parsers_distinguish_blue_standby_from_real_pages_and_apps() {
+    use crate::bench::{
+        cdp_targets_have_active_page, extract_xprop_title, is_chromium_wm_class,
+        is_standby_window_title, parse_xprop_client_list,
+    };
+
+    // Empty / standby-only CDP targets -> no active page
+    assert!(!cdp_targets_have_active_page(&json!([])));
+    assert!(!cdp_targets_have_active_page(&json!([
+        { "type": "page", "url": "file:///home/lho/.agents/desktop/sessions/google-ultra/standby.html" },
+        { "type": "page", "url": "about:blank" },
+        { "type": "service_worker", "url": "https://example.com/sw.js" }
+    ])));
+    // Any real page URL -> active
+    assert!(cdp_targets_have_active_page(&json!([
+        { "type": "page", "url": "file:///home/lho/.agents/desktop/sessions/cofre/standby.html" },
+        { "type": "page", "url": "https://vendedores.mercadolivre.com.br/anuncios" }
+    ])));
+
+    // X11 _NET_CLIENT_LIST parsing
+    assert!(parse_xprop_client_list("_NET_CLIENT_LIST(WINDOW): window id # ").is_empty());
+    assert!(parse_xprop_client_list("_NET_CLIENT_LIST:  not found.").is_empty());
+    assert!(parse_xprop_client_list("_NET_CLIENT_LIST(WINDOW): window id # 0x0").is_empty());
+    assert_eq!(
+        parse_xprop_client_list("_NET_CLIENT_LIST(WINDOW): window id # 0x200002, 0x200037"),
+        vec!["0x200002".to_string(), "0x200037".to_string()]
+    );
+
+    // WM_CLASS and title classifiers
+    let standby_xprop = concat!(
+        "WM_CLASS(STRING) = \"chromium (/home/lho/.agents/desktop/sessions/google-ultra/chromium)\", \"Chromium\"\n",
+        "_NET_WM_NAME(UTF8_STRING) = \"Bancada · google-ultra - Chromium\"\n"
+    );
+    assert!(is_chromium_wm_class(standby_xprop));
+    assert_eq!(
+        extract_xprop_title(standby_xprop).as_deref(),
+        Some("Bancada · google-ultra - Chromium")
+    );
+    assert!(is_standby_window_title("Bancada · google-ultra - Chromium"));
+    assert!(is_standby_window_title("New Tab - Chromium"));
+    assert!(!is_standby_window_title("Alterar anúncio - Chromium"));
+
+    let game_xprop = concat!(
+        "WM_CLASS(STRING) = \"combo\", \"Combo\"\n",
+        "_NET_WM_NAME(UTF8_STRING) = \"Combo\"\n"
+    );
+    assert!(!is_chromium_wm_class(game_xprop));
+}
+
+#[test]
+fn viewer_policy_shows_only_active_visible_work_or_explicit_human_open() {
+    use crate::views::{ViewerNeed, should_show_viewer};
+
+    // Empty desktop or blue standby page: NEVER open, even with recent activity or idle CDP socket.
+    assert!(!should_show_viewer(&ViewerNeed {
+        has_visible_work: false,
+        recent_activity: true,
+        cdp_clients: 3,
+        has_pending_checkpoint: true,
+        heavy_active: true,
+        ..Default::default()
+    }));
+
+    // Real visible work + recent activity / CDP / pending / heavy -> SHOW
+    assert!(should_show_viewer(&ViewerNeed {
+        has_visible_work: true,
+        recent_activity: true,
+        ..Default::default()
+    }));
+    assert!(should_show_viewer(&ViewerNeed {
+        has_visible_work: true,
+        cdp_clients: 1,
+        ..Default::default()
+    }));
+    assert!(should_show_viewer(&ViewerNeed {
+        has_visible_work: true,
+        has_pending_checkpoint: true,
+        ..Default::default()
+    }));
+    assert!(should_show_viewer(&ViewerNeed {
+        has_visible_work: true,
+        heavy_active: true,
+        ..Default::default()
+    }));
+
+    // Real visible work left completely idle with nothing holding it -> PARK
+    assert!(!should_show_viewer(&ViewerNeed {
+        has_visible_work: true,
+        recent_activity: false,
+        cdp_clients: 0,
+        has_pending_checkpoint: false,
+        heavy_active: false,
+        ..Default::default()
+    }));
+
+    // Explicit human open / peek / human control -> SHOW even if bench is currently empty
+    assert!(should_show_viewer(&ViewerNeed {
+        peeked: true,
+        has_visible_work: false,
+        ..Default::default()
+    }));
+    assert!(should_show_viewer(&ViewerNeed {
+        human_or_coop: true,
+        has_visible_work: false,
+        ..Default::default()
+    }));
+    assert!(should_show_viewer(&ViewerNeed {
+        human_opened_recently: true,
+        has_visible_work: false,
+        ..Default::default()
+    }));
+
+    // Host with no_viewers -> NEVER open
+    assert!(!should_show_viewer(&ViewerNeed {
+        no_viewers: true,
+        peeked: true,
+        has_visible_work: true,
+        recent_activity: true,
+        ..Default::default()
+    }));
+}

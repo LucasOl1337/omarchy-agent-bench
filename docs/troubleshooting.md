@@ -10,13 +10,21 @@ If both counts are zero, keep the same bench name and wait for a slot to open. A
 
 `agent-bench list` shows `display: :8N` and `viewer_pid: null`. Apps keep running.
 
+This is expected when a bench is idle (empty desktop or Chromium sitting only on its standby page): the Station viewer parks automatically so unused blue windows do not crowd the workspace, and reopens as soon as a real page or GUI app appears. To open a parked bench manually:
+
+```sh
+agent-bench visit NAME   # or: agent-bench dock NAME / agent-bench peek NAME
+```
+
+If a bench with active work still has no viewer, inspect the supervisor:
+
 ```sh
 journalctl --user -u agent-bench-views.service -e
 systemctl --user start agent-bench-views.service
 agent-bench dock NAME
 ```
 
-Crash / signal exits reschedule a reopen. A clean viewer close stays closed.
+Crash / signal exits reschedule a reopen. A clean viewer close stays closed until active work appears or the user opens it explicitly.
 
 ## `Acompanhamento indisponível`
 
