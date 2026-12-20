@@ -197,16 +197,18 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
     rotate_log_if_large(&log_path);
     let log_file = OpenOptions::new().create(true).append(true).open(&log_path)?;
 
-    // Allocate free X display :80..:200 under display lock.
+    // Allocate free X display :80..:199 under display lock.
     let (display, view_sock, mut xvnc) = {
         let _dlock = FileLock::exclusive(&paths.runtime_dir.join(".display-lock"))?;
-        let display = (80..200)
-            .find(|n| {
-                !Path::new(&format!("/tmp/.X{n}-lock")).exists()
-                    && !Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
-            })
-            .map(|n| format!(":{n}"))
-            .ok_or_else(|| anyhow!("Sem display livre para a bancada"))?;
+        let full = rt.join("display-full");
+        let _ = fs::remove_file(&full);
+        let Some(display) = crate::display::allocate() else {
+            // Capacity is not a crash. Report it to start() without triggering
+            // the service manager's Restart=on-failure loop.
+            let _ = fs::write(full, b"");
+            eprintln!("{}", crate::display::full_message(&name));
+            return Ok(());
+        };
 
         let auth = rt.join("Xauthority");
         fs::write(&auth, b"")?;
@@ -279,7 +281,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
         if !render_node.is_empty() {
             xvnc_cmd.args(["-rendernode", &render_node]);
         }
-        let mut xvnc = xvnc_cmd.spawn().context("iniciando Xvnc")?;
+        let mut xvnc = crate::display::Server(xvnc_cmd.spawn().context("iniciando Xvnc")?);
 
         // Wait for Xvnc Unix socket to accept connections (~20-80ms instead of polling xdotool!).
         let x_num = display.trim_start_matches(':');
@@ -287,7 +289,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut ready = false;
         while Instant::now() < deadline {
-            if let Some(code) = xvnc.try_wait()? {
+            if let Some(code) = xvnc.0.try_wait()? {
                 bail!("Xvnc encerrou ({code}); consulte {}", log_path.display());
             }
             if x_sock.exists() && std::os::unix::net::UnixStream::connect(&x_sock).is_ok() {
@@ -297,7 +299,6 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
             std::thread::sleep(Duration::from_millis(25));
         }
         if !ready {
-            let _ = xvnc.kill();
             bail!("Xvnc não ficou pronto em 15s");
         }
 
@@ -354,7 +355,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
         "engine_version": ENGINE_VERSION,
         "display": display,
         "geometry": cfg.geometry,
-        "server_pid": xvnc.id(),
+        "server_pid": xvnc.0.id(),
         "browser_scale": browser_scale,
         "render_driver": render_driver,
         "viewer_socket": view_sock.to_string_lossy(),
@@ -374,7 +375,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
         name: name.clone(),
         display,
         geometry: cfg.geometry.clone(),
-        server_pid: xvnc.id(),
+        server_pid: xvnc.0.id(),
         viewer_socket: view_sock,
         state_dir: st.clone(),
         browser_scale,
@@ -402,7 +403,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
             _ = sigterm.recv() => break,
             _ = sigint.recv() => break,
             _ = health.tick() => {
-                if xvnc.try_wait()?.is_some() || wm.try_wait()?.is_some() {
+                if xvnc.0.try_wait()?.is_some() || wm.try_wait()?.is_some() {
                     break;
                 }
             }
@@ -422,7 +423,7 @@ pub async fn serve(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
     let _ = fs::remove_file(&control_sock);
     let _ = fs::remove_file(rt.join("session.json"));
     let _ = wm.kill();
-    let _ = xvnc.kill();
+    let _ = wm.wait();
     Ok(())
 }
 
@@ -1023,6 +1024,8 @@ pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {
     }
     let env_vars = systemd_env()?;
     let service = bench_service(&name)?;
+    let full = paths.bench_runtime(&name).join("display-full");
+    let _ = fs::remove_file(&full);
     let status = Command::new("systemctl")
         .args(["--user", "start", &service])
         .env_clear()
@@ -1038,9 +1041,12 @@ pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {
             touch_activity(paths, &name);
             return Ok(info);
         }
+        if full.exists() {
+            bail!("{}", crate::display::full_message(&name));
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    bail!("Bancada não iniciou em 20s. Verifique journalctl --user -u {service}")
+    bail!("Bancada {name} não iniciou em 20s. Consulte agent-bench doctor {name} e journalctl --user -u {service}")
 }
 
 pub fn stop(paths: &Paths, name: &str, preserve_profile: bool) -> Result<()> {
@@ -1807,7 +1813,9 @@ pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
     let recent_errors = recent_sanitized_errors(paths, &name, 5);
     let pending = crate::web::pending_checkpoints(paths, &name);
     let fila_waiting = fila::waiting_reason_for(paths, cfg, &name);
-    let ok = missing_bins.is_empty() && views_alive;
+    let slots = crate::display::capacity();
+    let blocked = !running && slots.exhausted();
+    let ok = missing_bins.is_empty() && views_alive && !blocked;
 
     Ok(json!({
         "ok": ok,
@@ -1832,6 +1840,8 @@ pub fn doctor(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<Value> {
         "browser": browser,
         "missions": crate::web::live_mission_summaries(paths, &name),
         "pending_checkpoints": pending,
+        "display_slots": slots,
+        "display_advice": blocked.then(|| crate::display::full_message(&name)),
         "fila_waiting": fila_waiting,
         "recent_errors": recent_errors,
     }))

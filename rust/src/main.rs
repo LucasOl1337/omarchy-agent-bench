@@ -2,6 +2,7 @@ mod bench;
 mod config;
 mod control;
 mod cua;
+mod display;
 mod fila;
 mod gpu;
 mod human;

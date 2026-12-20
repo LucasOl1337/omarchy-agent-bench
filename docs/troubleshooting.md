@@ -1,5 +1,11 @@
 # Troubleshooting
 
+## No free display for a bench
+
+Run `agent-bench doctor NAME` on the host. Check `running` before retrying. For a stopped bench, `display_slots.free` counts unused displays and `display_slots.reclaimable` counts abandoned reservations. The report is read-only. Opening a new desktop with `agent-bench ensure NAME` automatically recovers verified stale slots.
+
+If both counts are zero, keep the same bench name and wait for a slot to open. Avoid repeated starts, manual deletion of X sockets or locks, and stopping other missions. For GPU waits check `fila_waiting` and `agent-bench fila status` separately. Once a disposable bench you created has no pending work, release it with `agent-bench stop NAME`.
+
 ## Viewer gone, desktop still alive
 
 `agent-bench list` shows `display: :8N` and `viewer_pid: null`. Apps keep running.

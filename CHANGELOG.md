@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1 — 2026-12-20
+
+- Shut down Xvnc gracefully and reclaim abandoned display reservations when opening a new desktop. Live, ambiguous and foreign reservations are preserved.
+- Report display capacity separately from GPU queue state in `agent-bench doctor NAME`. A full display range now returns a specific error without triggering automatic service restarts.
+
 ## 2.2.0 — 2026-12-17
 
 - Remote benches over SSH (`[remote_benches]`): route CLI, `agent-bench-web` and MCP calls to another machine with a persistent local CDP tunnel (`agent-bench-tunnel@NAME.service`), local-to-remote `fill-secret` via stdin, `cdp_allow_origins` loopback allowlist, `no_viewers = true` host mode and full docs (`docs/remote-benches.md`).
