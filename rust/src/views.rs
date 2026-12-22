@@ -25,6 +25,34 @@ use tokio::net::UnixListener;
 const LEAVE_GRACE_SECS: f64 = 1.2;
 const HUMAN_OPEN_GRACE_SECS: u64 = 60;
 
+/// Match Combo's tv-layout.lua. A second line means a desktop test session.
+/// Use the session marker, not the active workspace: a transient focus change
+/// must not release the TV. With no monitor mapping, defer automatic viewers.
+pub(crate) fn combo_reserves_output(paths: &Paths, monitor: Option<&str>) -> bool {
+    let Some(runtime) = paths.runtime_dir.parent() else { return false };
+    let tv = runtime.join("tv-gaming");
+    let Ok(marker) = fs::read_to_string(tv.join("active")) else { return false };
+    if marker.lines().nth(1).is_some() {
+        return false;
+    }
+    let Ok(output) = fs::read_to_string(tv.join("tv-output")) else { return false };
+    let output = output.trim();
+    !output.is_empty() && monitor.is_none_or(|name| name == output)
+}
+
+/// A layer-shell menu can leave activewindow pointing at a hidden viewer.
+/// Preserve the window if visibility cannot be confirmed.
+fn focused_viewer_pid() -> i32 {
+    let Ok(win) = hypr::active_window() else { return 0 };
+    if win.class == "Vncviewer"
+        && let Some(ws) = win.workspace
+        && hypr::visible_workspaces().is_ok_and(|shown| !shown.contains(&ws.id))
+    {
+        return 0;
+    }
+    win.pid
+}
+
 /// Inputs to decide whether a bench's TigerVNC viewer window should be open in the Station.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ViewerNeed {
@@ -600,6 +628,15 @@ impl Supervisor {
         if peeked || human_or_coop || human_opened_recently {
             return true;
         }
+        // Mapping or closing a background TigerVNC window can refocus the Station.
+        // Keep Xvnc running without a local viewer until Combo releases this output.
+        let monitor = match self.live_monitors.as_slice() {
+            [only] => Some(only.0.as_str()),
+            _ => self.entries.get(name).and_then(|e| e.monitor.as_deref()),
+        };
+        if combo_reserves_output(&self.paths, monitor) {
+            return false;
+        }
         let has_visible_work = bench::has_visible_work(&self.paths, name);
         if !has_visible_work {
             return false;
@@ -731,8 +768,7 @@ impl Supervisor {
                 .is_some_and(|e| e.parked && e.viewer_pid.is_none())
                 && !self.processes.contains_key(&name);
             if !already_parked {
-                let focused = hypr::active_window().map(|w| w.pid).unwrap_or(0);
-                self.park_viewer(&name, focused);
+                self.park_viewer(&name, focused_viewer_pid());
                 self.rebalance_viewers();
             }
             self.publish_bar();
@@ -1062,7 +1098,9 @@ impl Supervisor {
             return;
         };
         let focused_bench = all_clients.iter().find(|c| c.address == address).and_then(|c| {
-            if c.class != "Vncviewer" {
+            if c.class != "Vncviewer"
+                || !hypr::visible_workspaces().is_ok_and(|shown| shown.contains(&c.workspace.id))
+            {
                 return None;
             }
             self.entries
@@ -1189,8 +1227,7 @@ impl Supervisor {
                     .is_some_and(|e| !e.parked || e.viewer_pid.is_some())
                     || self.processes.contains_key(name);
                 if needs_close {
-                    let focused = *focused_cache
-                        .get_or_insert_with(|| hypr::active_window().map(|w| w.pid).unwrap_or(0));
+                    let focused = *focused_cache.get_or_insert_with(focused_viewer_pid);
                     self.park_viewer(name, focused);
                 }
             }

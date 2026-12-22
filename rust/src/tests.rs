@@ -872,6 +872,36 @@ fn viewer_policy_shows_only_active_visible_work_or_explicit_human_open() {
 }
 
 #[test]
+fn combo_only_reserves_its_tv_until_the_session_ends() {
+    use crate::views::combo_reserves_output;
+
+    let (root, paths) = temp_paths("combo-tv");
+    let dir = root.join("runtime/tv-gaming");
+    fs::create_dir_all(&dir).unwrap();
+    let active = dir.join("active");
+    let connector = dir.join("tv-output");
+    fs::write(&connector, "HDMI-A-1\n").unwrap();
+    let tv = Some("HDMI-A-1");
+    assert!(!combo_reserves_output(&paths, tv));
+
+    fs::write(&active, "3840x2160@60.00\n").unwrap();
+    assert!(combo_reserves_output(&paths, tv));
+    assert!(combo_reserves_output(&paths, None));
+    assert!(!combo_reserves_output(&paths, Some("DP-3")));
+
+    fs::write(&connector, "HDMI-A-2\n").unwrap();
+    assert!(!combo_reserves_output(&paths, tv));
+    assert!(combo_reserves_output(&paths, Some("HDMI-A-2")));
+    fs::write(&active, "monitor\nDP-3\n6\n").unwrap();
+    assert!(!combo_reserves_output(&paths, Some("HDMI-A-2")));
+    assert!(!combo_reserves_output(&paths, Some("DP-3")));
+
+    fs::remove_file(active).unwrap();
+    assert!(!combo_reserves_output(&paths, Some("HDMI-A-2")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn rescue_only_acts_on_a_child_held_for_long() {
     use crate::rescue::{overdue, parse_status};
 
