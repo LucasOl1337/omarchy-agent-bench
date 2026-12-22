@@ -10,6 +10,7 @@ mod hypr;
 mod profiles;
 mod remote;
 mod rescue;
+mod shared;
 mod views;
 mod web;
 
@@ -524,6 +525,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             } else {
                 argv
             };
+            shared::refuse_program(&name, &clean)?;
+            if shared::changes_screen(&clean) {
+                shared::take_turn(paths, &name, &clean.join(" "))?;
+            }
             let _ctrl = acquire_control(paths, &name)?;
             let res = bench_rpc(
                 paths,
@@ -546,6 +551,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             } else {
                 argv
             };
+            shared::refuse_program(&name, &clean)?;
+            if shared::changes_screen(&clean) {
+                shared::take_turn(paths, &name, &clean.join(" "))?;
+            }
             let _ctrl = acquire_control(paths, &name)?;
             let res = bench_rpc(
                 paths,
@@ -580,6 +589,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             if set {
                 let mut buf = String::new();
                 std::io::stdin().read_to_string(&mut buf)?;
+                shared::take_turn(paths, &name, "área de transferência")?;
                 let _ctrl = acquire_control(paths, &name)?;
                 let res = bench_rpc(paths, &name, &json!({ "action": "clipboard-set", "input": buf }), 10)?;
                 Ok(res.get("returncode").and_then(|v| v.as_i64()).unwrap_or(1) as i32)
@@ -598,7 +608,10 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             let cfg = paths.load_config();
             let open = read_open_viewers(paths);
             let report = bench::reap_report(paths, &cfg, &open);
-            let done = if apply { bench::reap_idle(paths, &cfg, &open) } else { Vec::new() };
+            let mut done = if apply { bench::reap_idle(paths, &cfg, &open) } else { Vec::new() };
+            if apply {
+                done.extend(shared::keep_house(paths));
+            }
             print_json(&json!({
                 "stop_idle_seconds": cfg.stop_idle_seconds,
                 "idle_seconds": cfg.idle_seconds,
@@ -692,6 +705,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             let name = normalize_name(&name)?;
             let (w, h) = crate::config::parse_geometry(&geometry)
                 .ok_or_else(|| anyhow::anyhow!("Geometria inválida '{geometry}'; use LARGURAxALTURA"))?;
+            shared::take_turn(paths, &name, "tamanho da tela")?;
             let res = bench::resize_bench(paths, &name, w as i32, h as i32)?;
             let tile = web::tile_bench(paths, &name, true).await.ok();
             print_json(&json!({ "resize": res, "tile": tile }));

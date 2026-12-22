@@ -959,3 +959,77 @@ fn mission_files_are_reread_only_when_they_change() {
     assert!(reasons().is_empty());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_shared_bench_runs_window_tools_and_nothing_else() {
+    use crate::shared::{changes_screen, refuse_program};
+    let argv = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    for blocked in [
+        "node test.mjs",
+        "bash -c true",
+        "env A=1 node x.mjs",
+        "chromium --headless",
+        "/tmp/xdotool key a",
+        "xdotool exec chromium",
+        "xdotool behave 1 focus exec x",
+        "xdotool /tmp/script",
+    ] {
+        assert!(refuse_program("cofre", &argv(blocked)).is_err(), "{blocked}");
+    }
+    for allowed in ["xdotool getwindowgeometry 5", "/usr/bin/import -window root a.png", "wmctrl -l"] {
+        assert!(refuse_program("cofre", &argv(allowed)).is_ok(), "{allowed}");
+        assert!(!changes_screen(&argv(allowed)), "{allowed}");
+    }
+    assert!(changes_screen(&argv("xdotool search --name x windowsize 1 2")));
+    assert!(changes_screen(&argv("xclip -selection clipboard -in")));
+    assert!(refuse_program("minha-bancada", &argv("node test.mjs")).is_ok());
+}
+
+#[test]
+fn the_turn_belongs_to_one_agent_until_it_lapses() {
+    use crate::shared::claim;
+    let first = claim(None, "claude:1", "click", 100.0).unwrap();
+    assert_eq!(claim(Some(first.clone()), "codex:2", "click", 101.0).unwrap_err().holder, "claude:1");
+    assert!(claim(Some(first.clone()), "claude:1", "drag", 101.0).unwrap().until > first.until);
+    assert_eq!(claim(Some(first), "codex:2", "click", 200.0).unwrap().holder, "codex:2");
+}
+
+#[test]
+fn memory_is_tight_when_little_is_free_or_everything_stalls() {
+    use crate::shared::memory_tight;
+    let free = |gib: u64| format!("MemTotal: 1 kB\nMemAvailable:   {} kB\n", gib * 1024 * 1024);
+    let psi = |v: &str| format!("some avg10=90.00 avg60=1\nfull avg10={v} avg60=1\n");
+    assert!(!memory_tight(&free(20), &psi("2.00"), 6));
+    assert!(memory_tight(&free(3), &psi("0.00"), 6));
+    assert!(memory_tight(&free(20), &psi("35.10"), 6));
+}
+
+#[test]
+fn only_abandoned_tabs_are_closed() {
+    use crate::web::idle_tab_ids;
+    let state = r#"{"last_updated": 100.0, "tabs": {
+        "velha": {}, "pendente": {"checkpoint": {"reason":"r","next_step":"n","at":1.0}},
+        "fixa": {}, "sumiu": {}}}"#;
+    let live: HashMap<String, String> = [
+        ("velha", "https://a.example/x"),
+        ("pendente", "https://b.example/"),
+        ("fixa", "https://web.whatsapp.com/"),
+    ]
+    .into_iter()
+    .map(|(t, u)| (t.to_string(), u.to_string()))
+    .collect();
+    let keep = vec!["https://web.whatsapp.com".to_string()];
+    assert_eq!(idle_tab_ids(state, 20_000.0, 10_800.0, &live, &keep), vec!["velha".to_string()]);
+    assert!(idle_tab_ids(state, 200.0, 10_800.0, &live, &keep).is_empty());
+}
+
+#[test]
+fn the_browser_is_identified_from_its_endpoint_file_alone() {
+    use crate::bench::endpoint_ws_url;
+    assert_eq!(
+        endpoint_ws_url("19081\n/devtools/browser/abc\n").as_deref(),
+        Some("ws://127.0.0.1:19081/devtools/browser/abc")
+    );
+    assert!(endpoint_ws_url("19081\n").is_none());
+    assert!(endpoint_ws_url("x\n/devtools/browser/abc").is_none());
+}

@@ -48,6 +48,18 @@ dailywork-navegacao = 8
 
 Com `[station_monitors]`, as bancadas daquela Station ocupam só os monitores listados e enchem o primeiro antes de passar ao próximo (só transbordam quando a menor janela ficaria abaixo de 960×640). O resto da Station fica livre para apps e terminais. Mudou o arquivo: `systemctl --user restart agent-bench-views.service`.
 
+## A bancada compartilhada (`cofre`)
+
+Um navegador logado atende todos os agentes, então lá cada um usa só a própria aba.
+
+- `exec` e `launch` aceitam apenas ferramentas de janela (`xdotool`, `xprop`, `wmctrl`, `xclip`, `xrandr`, `xwininfo`, `import`). Testes, scripts e outros navegadores vão em bancada própria.
+- O que mexe na tela inteira (clique por posição, tamanho, área de transferência) pede a vez, que vence 20 s depois da última ação. As abas do `agent-bench-web` seguem em paralelo.
+- Abas de uma missão parada há 3 h são fechadas, menos as com pendência registrada e as de sites fixos.
+- Os sites de `sessions/cofre/fixas.txt` (um endereço por linha) voltam depois que o navegador reinicia, e o `agent-bench-web` avisa cada missão do que ela perdeu.
+- Uma bancada nova espera, e depois é recusada, enquanto o PC estiver sem memória.
+
+`AGENT_BENCH_COMPARTILHADAS` lista as bancadas compartilhadas (padrão `cofre`).
+
 ## Estrutura do repositório
 
 ```text

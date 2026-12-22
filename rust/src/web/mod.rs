@@ -97,6 +97,8 @@ struct MissionState {
 struct TabRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     opened_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint: Option<CheckpointData>,
     #[serde(default)]
@@ -169,8 +171,9 @@ pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSum
     if digests.is_empty() {
         return Vec::new();
     }
-    let snap = bench::browser_snapshot(paths, bench_name);
-    let current_browser = snap.ws_url.unwrap_or_default();
+    // No CDP here: the supervisor lists every bench under its lock, and a mute browser
+    // would stall all other requests for as long as the read takes.
+    let current_browser = bench::browser_identity(paths, bench_name).unwrap_or_default();
     let now = unix_now();
     let mut out: Vec<MissionSummary> = digests
         .iter()
@@ -272,6 +275,89 @@ fn mission_digests(paths: &Paths, bench_name: &str) -> Vec<(String, Arc<MissionD
     }
     cache.retain(|p, _| !p.starts_with(&dir) || seen.contains(p));
     out
+}
+
+/// Tabs of a mission quiet for `idle_secs`, without a checkpoint and off the pinned sites.
+pub(crate) fn idle_tab_ids(state_json: &str, now: f64, idle_secs: f64, live: &HashMap<String, String>, keep: &[String]) -> Vec<String> {
+    let Ok(st) = serde_json::from_str::<MissionState>(state_json) else {
+        return Vec::new();
+    };
+    if now - st.last_updated < idle_secs {
+        return Vec::new();
+    }
+    st.tabs
+        .iter()
+        .filter(|(_, rec)| rec.checkpoint.is_none())
+        .filter(|(tab, _)| {
+            live.get(*tab)
+                .is_some_and(|url| !keep.iter().any(|k| url.starts_with(k.as_str())))
+        })
+        .map(|(tab, _)| tab.clone())
+        .collect()
+}
+
+/// Closes idle tabs of a shared bench and returns how many. Always leaves one page open.
+pub fn close_idle_tabs(paths: &Paths, bench_name: &str, idle_secs: f64, keep: &[String]) -> usize {
+    let run = async {
+        let Some(ws_url) = bench::browser_snapshot(paths, bench_name).ws_url else {
+            return Ok(0);
+        };
+        let dir = paths.bench_state(bench_name).join("web-missions");
+        let Some(_lock) = FileLock::try_exclusive(&dir.join("web.lock"))? else {
+            return Ok(0);
+        };
+        let mut cdp = CdpClient::connect(&ws_url).await?;
+        let targets = cdp.call("Target.getTargets", json!({}), None).await?;
+        let mut live: HashMap<String, String> = targets
+            .get("targetInfos")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+            .filter_map(|t| {
+                Some((t.get("targetId")?.as_str()?.to_string(), t.get("url")?.as_str()?.to_string()))
+            })
+            .collect();
+        let mut closed = 0;
+        for entry in fs::read_dir(&dir)?.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else { continue };
+            let idle = idle_tab_ids(&text, unix_now(), idle_secs, &live, keep);
+            if idle.is_empty() {
+                continue;
+            }
+            let Ok(mut state) = serde_json::from_str::<MissionState>(&text) else { continue };
+            for tab in idle {
+                if live.len() <= 1 {
+                    break;
+                }
+                if cdp.call("Target.closeTarget", json!({ "targetId": tab }), None).await.is_ok() {
+                    live.remove(&tab);
+                    state.tabs.remove(&tab);
+                    closed += 1;
+                }
+            }
+            atomic_write_private(&path, &serde_json::to_vec(&state)?)?;
+        }
+        cdp.close().await;
+        Ok::<usize, anyhow::Error>(closed)
+    };
+    // The reaper is synchronous; give the CDP calls their own small runtime.
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|rt| rt.block_on(run).ok())
+                .unwrap_or(0)
+        })
+        .join()
+        .unwrap_or(0)
+    })
 }
 
 /// Locate a mission's live tab across benches for `agent-bench focus-mission`.
@@ -841,6 +927,7 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
 
     // Resilient browser restart handling: NEVER silently wipe pending checkpoints!
     let mut browser_restarted = false;
+    let mut lost_tabs: Vec<String> = Vec::new();
     if !state.browser.is_empty() && state.browser != ws_url {
         let now = unix_now();
         for (tab, rec) in &state.tabs {
@@ -856,6 +943,7 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
                 });
             }
         }
+        lost_tabs = state.tabs.values().filter_map(|r| r.url.clone()).collect();
         state.tabs.clear();
         state.browser = ws_url.clone();
         browser_restarted = true;
@@ -890,6 +978,12 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
         execute_single(paths, &mut cdp, &mut state, &bench_name, &mission_name, &args, None).await
     };
 
+    if let Ok(val) = &op_res
+        && let Some(url) = args.get("url").and_then(|v| v.as_str())
+        && let Some(rec) = val.get("tab").and_then(|v| v.as_str()).and_then(|t| state.tabs.get_mut(t))
+    {
+        rec.url = Some(url.to_string());
+    }
     state.last_action = Some(raw_action.clone());
     state.last_updated = unix_now();
     let _ = atomic_write_private(&state_path, &serde_json::to_vec(&state)?);
@@ -931,6 +1025,9 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
             );
             if browser_restarted {
                 notes.insert("browser_restarted".into(), json!(true));
+                if !lost_tabs.is_empty() {
+                    notes.insert("lost_tabs".into(), json!(lost_tabs));
+                }
                 if !state.preserved_checkpoints.is_empty() {
                     notes.insert(
                         "preserved_checkpoints".into(),
@@ -957,6 +1054,12 @@ pub async fn run(paths: &Paths, mut args: Value) -> Result<Value> {
                 tab_arg.as_deref(),
                 Some(err_code),
             );
+            if browser_restarted {
+                bail!(
+                    "{err}. O navegador da bancada reiniciou desde a sua última ação; abra de novo: {}",
+                    if lost_tabs.is_empty() { "suas abas".to_string() } else { lost_tabs.join(" ") }
+                );
+            }
             Err(err)
         }
     }

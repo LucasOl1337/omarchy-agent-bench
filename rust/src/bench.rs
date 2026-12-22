@@ -677,6 +677,9 @@ async fn process_serve_req(
             if argv.is_empty() {
                 return json!({ "error": "argv inválido" });
             }
+            if let Err(e) = crate::shared::refuse_program(&bench_name, &argv) {
+                return json!({ "error": e.to_string() });
+            }
             let cwd = req
                 .get("cwd")
                 .and_then(|v| v.as_str())
@@ -725,6 +728,9 @@ async fn process_serve_req(
                 .unwrap_or_default();
             if argv.is_empty() {
                 return json!({ "error": "argv inválido" });
+            }
+            if let Err(e) = crate::shared::refuse_program(&bench_name, &argv) {
+                return json!({ "error": e.to_string() });
             }
             let cwd = req
                 .get("cwd")
@@ -1027,6 +1033,7 @@ pub fn start(paths: &Paths, name: &str, owner: Option<&str>) -> Result<Value> {
         touch_activity(paths, &name);
         return Ok(info);
     }
+    crate::shared::wait_for_memory(&name)?;
     let env_vars = systemd_env()?;
     let service = bench_service(&name)?;
     let full = paths.bench_runtime(&name).join("display-full");
@@ -1299,6 +1306,24 @@ pub fn http_local_get_json(port: u16, path: &str, method: &str) -> Result<Value>
         raw
     };
     Ok(serde_json::from_str(body.trim())?)
+}
+
+/// Websocket URL of the browser running in the bench, read from its profile without asking it.
+pub fn browser_identity(paths: &Paths, name: &str) -> Option<String> {
+    let profile = paths.bench_state(name).join("chromium");
+    let (_, lives_in) = profile_owner_process(&profile).ok()??;
+    if lives_in.as_deref() != Some(name) {
+        return None;
+    }
+    endpoint_ws_url(&fs::read_to_string(profile.join("DevToolsActivePort")).ok()?)
+}
+
+/// `DevToolsActivePort` holds the port on its first line and the browser path on the second.
+pub(crate) fn endpoint_ws_url(text: &str) -> Option<String> {
+    let mut lines = text.lines();
+    let port: u16 = lines.next()?.trim().parse().ok()?;
+    let path = lines.next()?.trim();
+    path.starts_with("/devtools/browser/").then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
 pub fn browser_snapshot(paths: &Paths, name: &str) -> BrowserSnapshot {
@@ -1818,6 +1843,7 @@ pub fn open_browser(
             format!("--user-data-dir={}", profile.to_string_lossy()),
             standby_url,
         ]);
+        argv.extend(crate::shared::pinned(paths, name));
 
         let render = detect_integrated_gpu();
         let gpu_env = chromium_gpu_env(&render);

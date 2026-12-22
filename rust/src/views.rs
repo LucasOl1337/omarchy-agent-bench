@@ -1596,6 +1596,10 @@ fn reap_round(sup: &Mutex<Supervisor>) {
         eprintln!("agent-bench-views reap: {}", stopped.join(","));
     }
     let _ = fila::promote(&paths, &cfg);
+    let kept = crate::shared::keep_house(&paths);
+    if !kept.is_empty() {
+        eprintln!("agent-bench-views cofre: {}", kept.join(","));
+    }
     let gc_due = {
         let mut s = sup.lock().unwrap();
         let due = s.last_gc.elapsed() >= Duration::from_secs(3600);

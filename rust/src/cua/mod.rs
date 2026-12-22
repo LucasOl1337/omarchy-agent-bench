@@ -485,6 +485,9 @@ pub async fn run_mcp_server(paths: &Paths, cfg: &BenchConfig, tools_filter: Opti
                     let call_res: Result<Value> = async {
                         let _ = bench::ensure(paths, &bench_name, Some(&infer_owner()), false, None)?;
                         let guard = guard_cua_request(paths, &bench_name, &fwd)?;
+                        if crate::shared::is_input_tool(tool) {
+                            crate::shared::take_turn(paths, &bench_name, tool)?;
+                        }
                         let _ctrl = if !READ_ONLY_TOOLS.contains(&tool) {
                             Some(acquire_control(paths, &bench_name)?)
                         } else {
@@ -621,6 +624,7 @@ async fn handle_hub_tool(paths: &Paths, cfg: &BenchConfig, tool: &str, args: Val
         }
         "bench_clipboard_set" => {
             let _ = bench::ensure(paths, b, Some(&owner), false, None)?;
+            crate::shared::take_turn(paths, b, "área de transferência")?;
             let _ctrl = acquire_control(paths, b)?;
             let _ = bench_rpc(
                 paths,
@@ -636,6 +640,11 @@ async fn handle_hub_tool(paths: &Paths, cfg: &BenchConfig, tool: &str, args: Val
                 .get("argv")
                 .cloned()
                 .ok_or_else(|| anyhow!("argv inválido"))?;
+            let words: Vec<String> = serde_json::from_value(argv.clone())?;
+            crate::shared::refuse_program(b, &words)?;
+            if crate::shared::changes_screen(&words) {
+                crate::shared::take_turn(paths, b, &words.join(" "))?;
+            }
             let _ctrl = acquire_control(paths, b)?;
             let act = if tool == "bench_launch" { "launch" } else { "exec" };
             bench_rpc(

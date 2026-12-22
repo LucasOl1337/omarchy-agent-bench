@@ -48,6 +48,18 @@ dailywork-navegacao = 8
 
 With `[station_monitors]`, benches on that Station use only the listed monitors and fill the first before moving to the next (spilling only when the smallest tile would drop below 960×640). The rest of the Station stays free for apps and terminals. After editing: `systemctl --user restart agent-bench-views.service`.
 
+## The shared bench (`cofre`)
+
+One logged-in browser serves every agent, so agents only use their own tab there.
+
+- `exec` and `launch` accept window tools only (`xdotool`, `xprop`, `wmctrl`, `xclip`, `xrandr`, `xwininfo`, `import`). Tests, scripts and other browsers need a bench of their own.
+- Actions on the whole screen (clicks by position, resizing, clipboard) take a turn that lapses 20 s after the holder's last action. Tabs driven by `agent-bench-web` run in parallel.
+- Tabs of a mission quiet for 3 h are closed, unless they have a checkpoint or sit on a pinned site.
+- Sites in `sessions/cofre/fixas.txt` (one URL per line) come back after a browser restart, and `agent-bench-web` tells each mission which tabs it lost.
+- A new bench waits, then is refused, while the PC is out of memory.
+
+`AGENT_BENCH_COMPARTILHADAS` lists the shared benches (default `cofre`).
+
 ## Repository layout
 
 ```text
