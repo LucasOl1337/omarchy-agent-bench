@@ -457,6 +457,7 @@ async fn dispatch_cli(paths: &Paths, cfg: &config::BenchConfig, here: bool, cmd:
             print_json(&json!({
                 "engine": "rust",
                 "version": bench::ENGINE_VERSION,
+                "commit": bench::ENGINE_COMMIT,
                 "render_node": gpu.render_node,
                 "render_driver": gpu.driver,
                 "layout": layout,

@@ -29,6 +29,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::net::UnixListener;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_COMMIT: &str = env!("AGENT_BENCH_COMMIT");
 
 const DROP_ENV: &[&str] = &[
     "DISPLAY",

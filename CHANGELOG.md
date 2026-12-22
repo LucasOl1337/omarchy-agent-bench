@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 2.3.0 — 2026-12-22
+
+- The shared bench (`cofre`) is now for browser tabs only: `exec` and `launch` accept just the window tools and answer `cofre_fechado` to anything else. Run tests and apps in a bench of your own.
+- Agents take turns on the shared bench's mouse, keyboard, clipboard and window size; a second agent waits up to 25 seconds and then gets `vez_ocupada`.
+- The supervisor keeps the shared bench in order: it reopens a browser that was killed with the pinned sites (`fixas.txt`), closes tabs idle for 3 hours unless they are pinned or hold a checkpoint, and the next web action of a mission says the browser restarted and which page it lost.
+- Starting a new bench waits while the machine is short of memory and fails with `pc_sem_memoria` after 60 seconds. The shared bench is never held back.
+- Viewers stay closed while Combo owns the TV output.
+- `agent-bench versao` and `bar.json` report the source commit (`commit`, `engine_commit`).
 - Free a bench Chromium that stops answering after its GPU process crashes while the crash reporter still holds it. The supervisor ends only that reporter within about 10 seconds; tabs and logins stay open.
 - A mute browser no longer stalls the other benches: the supervisor waits for it once and then leaves it alone for 15 seconds.
 - Requests stay fast with many missions: mission files are parsed only when they change, benches are checked at the same time, and stopping idle benches no longer blocks other requests.

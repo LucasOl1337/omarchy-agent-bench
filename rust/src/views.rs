@@ -1327,6 +1327,7 @@ impl Supervisor {
             "updated": now,
             "engine": "rust",
             "engine_version": crate::bench::ENGINE_VERSION,
+            "engine_commit": crate::bench::ENGINE_COMMIT,
             "station": self.layout.station,
             "workspaces": self.layout.workspaces,
             "idle_timeout_seconds": self.cfg.idle_seconds,
