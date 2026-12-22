@@ -903,3 +903,29 @@ fn a_mute_browser_is_asked_only_once() {
     assert!(cdp_targets_unless_mute(port).is_none());
     assert!(t.elapsed() < Duration::from_millis(200), "second read must not wait");
 }
+
+#[test]
+fn mission_files_are_reread_only_when_they_change() {
+    use crate::web::pending_checkpoints;
+
+    let (root, paths) = temp_paths("missoes");
+    let dir = paths.bench_state("cofre").join("web-missions");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("m1.json");
+    let write = |reason: &str| {
+        let cp = json!({ "mission": "m1", "tab": "T", "reason": reason, "next_step": "x", "at": crate::config::unix_now() });
+        fs::write(&file, json!({ "preserved_checkpoints": [cp] }).to_string()).unwrap();
+    };
+    let reasons = || pending_checkpoints(&paths, "cofre").into_iter().map(|c| c.reason).collect::<Vec<_>>();
+
+    write("espera");
+    assert_eq!(reasons(), ["espera"]);
+    assert_eq!(reasons(), ["espera"]);
+    write("resposta do cliente");
+    assert_eq!(reasons(), ["resposta do cliente"]);
+    fs::write(dir.join("ruim.json"), "{").unwrap();
+    assert_eq!(reasons(), ["resposta do cliente"]);
+    fs::remove_file(&file).unwrap();
+    assert!(reasons().is_empty());
+    fs::remove_dir_all(root).unwrap();
+}

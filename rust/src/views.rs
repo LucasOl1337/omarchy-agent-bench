@@ -1170,20 +1170,7 @@ impl Supervisor {
     }
 
     fn scan_benches(&mut self) {
-        let mut alive = Vec::new();
-        if let Ok(rd) = fs::read_dir(&self.paths.runtime_dir) {
-            for entry in rd.flatten() {
-                if !entry.path().join("control.sock").exists() {
-                    continue;
-                }
-                if let Some(name) = entry.file_name().to_str()
-                    && self.live_bench(name).is_ok()
-                {
-                    alive.push(name.to_string());
-                }
-            }
-        }
-        alive.sort();
+        let alive = alive_benches(&self.paths);
         let mut focused_cache: Option<i32> = None;
         for name in &alive {
             self.register_entry(name);
@@ -1502,6 +1489,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     let mut departed_tick = tokio::time::interval(Duration::from_secs(2));
     let mut scan_tick = tokio::time::interval(Duration::from_secs(5));
     let mut reap_tick = tokio::time::interval(Duration::from_secs(60));
+    let mut reaping: Option<tokio::task::JoinHandle<()>> = None;
 
     loop {
         tokio::select! {
@@ -1521,28 +1509,11 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
                 s.publish_bar();
             }
             _ = reap_tick.tick() => {
-                let (paths_c, cfg_c, open_viewers) = {
-                    let s = sup.lock().unwrap();
-                    let open: Vec<String> = s
-                        .entries
-                        .iter()
-                        .filter(|(_, e)| e.viewer_pid.is_some() && !e.parked)
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    (s.paths.clone(), s.cfg.clone(), open)
-                };
-                let stopped = bench::reap_idle(&paths_c, &cfg_c, &open_viewers);
-                if !stopped.is_empty() {
-                    eprintln!("agent-bench-views reap: {}", stopped.join(","));
+                // Stopping benches takes seconds: never on this loop, which also accepts requests.
+                if reaping.as_ref().is_none_or(|r| r.is_finished()) {
+                    let sup_r = Arc::clone(&sup);
+                    reaping = Some(tokio::task::spawn_blocking(move || reap_round(&sup_r)));
                 }
-                let _ = fila::promote(&paths_c, &cfg_c);
-                let mut s = sup.lock().unwrap();
-                if s.last_gc.elapsed() >= Duration::from_secs(3600) {
-                    let _ = gc_sessions(&paths_c, crate::config::DEFAULT_GC_DAYS, true, true);
-                    s.last_gc = Instant::now();
-                }
-                s.scan_benches();
-                s.publish_bar();
             }
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
@@ -1569,6 +1540,59 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
 
     let _ = fs::remove_file(&sock_path);
     Ok(())
+}
+
+/// Idle reaper, heavy queue promotion and hourly profile cleanup.
+fn reap_round(sup: &Mutex<Supervisor>) {
+    let (paths, cfg, open_viewers) = {
+        let s = sup.lock().unwrap();
+        let open: Vec<String> = s
+            .entries
+            .iter()
+            .filter(|(_, e)| e.viewer_pid.is_some() && !e.parked)
+            .map(|(n, _)| n.clone())
+            .collect();
+        (s.paths.clone(), s.cfg.clone(), open)
+    };
+    let stopped = bench::reap_idle(&paths, &cfg, &open_viewers);
+    if !stopped.is_empty() {
+        eprintln!("agent-bench-views reap: {}", stopped.join(","));
+    }
+    let _ = fila::promote(&paths, &cfg);
+    let gc_due = {
+        let mut s = sup.lock().unwrap();
+        let due = s.last_gc.elapsed() >= Duration::from_secs(3600);
+        if due {
+            s.last_gc = Instant::now();
+        }
+        due
+    };
+    if gc_due {
+        let _ = gc_sessions(&paths, crate::config::DEFAULT_GC_DAYS, true, true);
+    }
+    let mut s = sup.lock().unwrap();
+    s.scan_benches();
+    s.publish_bar();
+}
+
+/// Benches answering on their control socket. Asked all at once, so a slow one costs its
+/// own 2s timeout and not one after the other.
+fn alive_benches(paths: &Paths) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(&paths.runtime_dir) else { return Vec::new() };
+    let names: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.path().join("control.sock").exists())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect();
+    let mut alive: Vec<String> = std::thread::scope(|scope| {
+        let asks: Vec<_> = names
+            .into_iter()
+            .map(|n| scope.spawn(move || bench_rpc(paths, &n, &json!({ "action": "status" }), 2).is_ok().then_some(n)))
+            .collect();
+        asks.into_iter().filter_map(|a| a.join().ok().flatten()).collect()
+    });
+    alive.sort();
+    alive
 }
 
 /// Trigger background window re-tiling after a bench's Xvnc geometry changes.

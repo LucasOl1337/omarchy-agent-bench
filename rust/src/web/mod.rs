@@ -18,6 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SNAPSHOT_HISTORY: usize = 3;
@@ -164,93 +165,113 @@ struct StoredSnapshot {
 
 /// Summarize active missions for `bar.json` and `agent-bench list` (privacy-safe: NO URLs or titles).
 pub fn live_mission_summaries(paths: &Paths, bench_name: &str) -> Vec<MissionSummary> {
-    let dir = paths.bench_state(bench_name).join("web-missions");
-    let Ok(rd) = fs::read_dir(&dir) else {
+    let digests = mission_digests(paths, bench_name);
+    if digests.is_empty() {
         return Vec::new();
-    };
+    }
     let snap = bench::browser_snapshot(paths, bench_name);
     let current_browser = snap.ws_url.unwrap_or_default();
     let now = unix_now();
-    let mut out = Vec::new();
-
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(mission) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Ok(text) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let Ok(st) = serde_json::from_str::<MissionState>(&text) else {
-            continue;
-        };
-        let has_live_tabs = !current_browser.is_empty() && st.browser == current_browser && !st.tabs.is_empty();
-        let has_pending = st.tabs.values().any(|t| {
-            t.checkpoint
-                .as_ref()
-                .is_some_and(|c| now - c.at <= PENDING_TTL_SECS)
-        }) || st
-            .preserved_checkpoints
-            .iter()
-            .any(|c| now - c.at <= PENDING_TTL_SECS);
-        if has_live_tabs || has_pending {
-            out.push(MissionSummary {
-                mission: mission.to_string(),
-                tabs: if has_live_tabs { st.tabs.len() } else { 0 },
+    let mut out: Vec<MissionSummary> = digests
+        .iter()
+        .filter_map(|(mission, d)| {
+            let live = !current_browser.is_empty() && d.browser == current_browser && d.tabs > 0;
+            let has_pending = d.checkpoints.iter().any(|c| now - c.at <= PENDING_TTL_SECS);
+            (live || has_pending).then(|| MissionSummary {
+                mission: mission.clone(),
+                tabs: if live { d.tabs } else { 0 },
                 has_pending,
-                last_action: st.last_action,
-            });
-        }
-    }
+                last_action: d.last_action.clone(),
+            })
+        })
+        .collect();
     out.sort_by(|a, b| a.mission.cmp(&b.mission));
     out
 }
 
 pub fn pending_checkpoints(paths: &Paths, bench_name: &str) -> Vec<PendingCheckpoint> {
+    let now = unix_now();
+    mission_digests(paths, bench_name)
+        .iter()
+        .flat_map(|(_, d)| &d.checkpoints)
+        .filter(|c| now - c.at <= PENDING_TTL_SECS)
+        .cloned()
+        .collect()
+}
+
+/// What the supervisor needs from a mission file, kept in memory while the file is unchanged.
+struct MissionDigest {
+    browser: String,
+    tabs: usize,
+    last_action: Option<String>,
+    checkpoints: Vec<PendingCheckpoint>,
+}
+
+type DigestCache = HashMap<PathBuf, (std::time::SystemTime, u64, Arc<MissionDigest>)>;
+
+/// Shared benches pile up over a thousand finished missions. Parsing all of them on every
+/// request kept the supervisor busy for seconds, so only new or changed files are read.
+fn mission_digests(paths: &Paths, bench_name: &str) -> Vec<(String, Arc<MissionDigest>)> {
+    static CACHE: Mutex<Option<DigestCache>> = Mutex::new(None);
     let dir = paths.bench_state(bench_name).join("web-missions");
     let Ok(rd) = fs::read_dir(&dir) else {
         return Vec::new();
     };
-    let now = unix_now();
-    let mut found = Vec::new();
+    let mut guard = CACHE.lock().unwrap();
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for entry in rd.flatten() {
         let p = entry.path();
         if p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Some(mission) = p.file_stem().and_then(|s| s.to_str()) else {
+        let Some(mission) = p.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
             continue;
         };
-        let Ok(st) = fs::read_to_string(&p)
+        let Ok((modified, len)) = entry.metadata().and_then(|m| Ok((m.modified()?, m.len()))) else {
+            continue;
+        };
+        seen.insert(p.clone());
+        if let Some((m, l, d)) = cache.get(&p)
+            && *m == modified
+            && *l == len
+        {
+            out.push((mission, Arc::clone(d)));
+            continue;
+        }
+        let Some(st) = fs::read_to_string(&p)
             .ok()
             .and_then(|s| serde_json::from_str::<MissionState>(&s).ok())
-            .ok_or(())
         else {
             continue;
         };
-        for (tab, rec) in &st.tabs {
-            if let Some(cp) = &rec.checkpoint
-                && now - cp.at <= PENDING_TTL_SECS
-            {
-                found.push(PendingCheckpoint {
-                    mission: mission.to_string(),
+        let mut checkpoints: Vec<PendingCheckpoint> = st
+            .tabs
+            .iter()
+            .filter_map(|(tab, rec)| {
+                let cp = rec.checkpoint.as_ref()?;
+                Some(PendingCheckpoint {
+                    mission: mission.clone(),
                     tab: tab.clone(),
                     reason: cp.reason.clone(),
                     next_step: cp.next_step.clone(),
                     at: cp.at,
-                });
-            }
-        }
-        for cp in &st.preserved_checkpoints {
-            if now - cp.at <= PENDING_TTL_SECS {
-                found.push(cp.clone());
-            }
-        }
+                })
+            })
+            .collect();
+        checkpoints.extend(st.preserved_checkpoints.iter().cloned());
+        let digest = Arc::new(MissionDigest {
+            browser: st.browser,
+            tabs: st.tabs.len(),
+            last_action: st.last_action,
+            checkpoints,
+        });
+        cache.insert(p, (modified, len, Arc::clone(&digest)));
+        out.push((mission, digest));
     }
-    found
+    cache.retain(|p, _| !p.starts_with(&dir) || seen.contains(p));
+    out
 }
 
 /// Locate a mission's live tab across benches for `agent-bench focus-mission`.

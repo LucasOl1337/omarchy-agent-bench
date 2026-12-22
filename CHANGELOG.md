@@ -4,6 +4,7 @@
 
 - Free a bench Chromium that stops answering after its GPU process crashes while the crash reporter still holds it. The supervisor ends only that reporter within about 10 seconds; tabs and logins stay open.
 - A mute browser no longer stalls the other benches: the supervisor waits for it once and then leaves it alone for 15 seconds.
+- Requests stay fast with many missions: mission files are parsed only when they change, benches are checked at the same time, and stopping idle benches no longer blocks other requests.
 
 ## 2.2.2 — 2026-12-20
 
