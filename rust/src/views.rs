@@ -1453,6 +1453,7 @@ pub async fn run_supervisor(paths: &Paths, cfg: &BenchConfig) -> Result<()> {
     // Notify systemd IMMEDIATELY after views.sock is bound so restart never times out
     // even when many benches need viewers re-attached in scan_benches()!
     notify_systemd_ready();
+    crate::rescue::spawn();
     let sup_init = Arc::clone(&sup);
     tokio::task::spawn_blocking(move || {
         let mut s = sup_init.lock().unwrap();

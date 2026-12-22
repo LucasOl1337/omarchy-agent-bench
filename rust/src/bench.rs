@@ -1519,6 +1519,33 @@ pub fn is_standby_window_title(title: &str) -> bool {
         )
 }
 
+/// How long the supervisor leaves a mute CDP port alone. Each unanswered read costs 3s
+/// with the supervisor locked, which used to stall every other bench.
+const MUTE_PORT_PAUSE: Duration = Duration::from_secs(15);
+
+/// `/json/list` for the supervisor, skipping a port that just timed out.
+pub(crate) fn cdp_targets_unless_mute(port: u16) -> Option<Value> {
+    static MUTE: Mutex<BTreeMap<u16, Instant>> = Mutex::new(BTreeMap::new());
+    if MUTE.lock().unwrap().get(&port).is_some_and(|t| t.elapsed() < MUTE_PORT_PAUSE) {
+        return None;
+    }
+    match http_local_get_json(port, "/json/list", "GET") {
+        Ok(targets) => {
+            MUTE.lock().unwrap().remove(&port);
+            Some(targets)
+        }
+        Err(e) => {
+            let timed_out = e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+            });
+            if timed_out {
+                MUTE.lock().unwrap().insert(port, Instant::now());
+            }
+            None
+        }
+    }
+}
+
 /// Inspect the bench's actual X11 + Chromium surface to determine whether anything real
 /// (a non-standby web page or a non-Chromium GUI app/game) is currently shown on screen.
 /// Returns `false` for empty blue Openbox desktops and Chromium sitting only on `standby.html`.
@@ -1530,7 +1557,7 @@ pub fn has_visible_work(paths: &Paths, name: &str) -> bool {
     // Fast path: check Chromium CDP `/json/list` over loopback (~0.3ms).
     let mut cdp_all_idle = false;
     if let Ok(port) = cdp_port_from_info(&sess)
-        && let Ok(targets) = http_local_get_json(port, "/json/list", "GET")
+        && let Some(targets) = cdp_targets_unless_mute(port)
     {
         if cdp_targets_have_active_page(&targets) {
             return true;

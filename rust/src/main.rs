@@ -9,6 +9,7 @@ mod human;
 mod hypr;
 mod profiles;
 mod remote;
+mod rescue;
 mod views;
 mod web;
 

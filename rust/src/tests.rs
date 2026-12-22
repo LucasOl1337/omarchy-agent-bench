@@ -3,8 +3,10 @@ use crate::cua::guard::{filter_cua_catalog, guard_cua_request, normalize_cua_req
 use crate::hypr::{HyprEvent, parse_event_line};
 use crate::profiles::{ProfileCatalog, gc_sessions, provide_bench_profile};
 use serde_json::json;
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 fn temp_paths(tag: &str) -> (PathBuf, Paths) {
     let root = std::env::temp_dir().join(format!(
@@ -867,4 +869,37 @@ fn viewer_policy_shows_only_active_visible_work_or_explicit_human_open() {
         recent_activity: true,
         ..Default::default()
     }));
+}
+
+#[test]
+fn rescue_only_acts_on_a_child_held_for_long() {
+    use crate::rescue::{overdue, parse_status};
+
+    let zombie = "Name:\tchromium\nState:\tZ (zombie)\nPPid:\t7256\nTracerPid:\t7243\n";
+    assert_eq!(parse_status(zombie), Some(("chromium".into(), 'Z', 7243)));
+    assert_eq!(parse_status("Name:\tx\n"), None);
+
+    let mut seen = HashMap::new();
+    let t = Instant::now();
+    let after = |s| t + Duration::from_secs(s);
+    assert!(overdue(&mut seen, &[(1, 2)], t).is_empty());
+    assert!(overdue(&mut seen, &[(1, 2)], after(3)).is_empty());
+    assert_eq!(overdue(&mut seen, &[(1, 2), (5, 6)], after(6)), [(1, 2)]);
+    // A report that finished on its own starts from zero if the pair ever returns.
+    assert!(overdue(&mut seen, &[], after(7)).is_empty());
+    assert!(overdue(&mut seen, &[(1, 2)], after(8)).is_empty());
+}
+
+#[test]
+fn a_mute_browser_is_asked_only_once() {
+    use crate::bench::cdp_targets_unless_mute;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let t = Instant::now();
+    assert!(cdp_targets_unless_mute(port).is_none());
+    assert!(t.elapsed() >= Duration::from_secs(2), "first read waits for the browser");
+    let t = Instant::now();
+    assert!(cdp_targets_unless_mute(port).is_none());
+    assert!(t.elapsed() < Duration::from_millis(200), "second read must not wait");
 }

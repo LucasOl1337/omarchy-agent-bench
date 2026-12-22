@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Free a bench Chromium that stops answering after its GPU process crashes while the crash reporter still holds it. The supervisor ends only that reporter within about 10 seconds; tabs and logins stay open.
+- A mute browser no longer stalls the other benches: the supervisor waits for it once and then leaves it alone for 15 seconds.
+
 ## 2.2.2 — 2026-12-20
 
 - Keep Station viewers open only for benches with real visible work (non-standby Chromium pages or non-Chromium X11 apps/games) or explicit human open/control (`visit`, `peek`, `collaborate`, `dock`). Empty desktops and `standby.html`-only benches stay parked while Xvnc/Chromium remain warm in the background, including `always_open` benches.
