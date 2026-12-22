@@ -26,6 +26,12 @@ agent-bench stop NAME           # not padrao; not mid-form
 agent-bench gc                  # dry-run; gc --apply deletes expired dirs
 ```
 
+`cofre` is for browser tabs only (`agent-bench-web --bench cofre --mission YOURS`).
+`exec`/`launch` there accept only window tools and answer `cofre_fechado` otherwise:
+run tests, scripts and other apps in a bench of your own. Mouse, keyboard,
+clipboard and window size on `cofre` go one agent at a time (`vez_ocupada`).
+`pc_sem_memoria` means no new bench was opened: stop your finished benches.
+
 MCP stdio: `agent-bench-mcp`. Tools: `bench_ensure`, `bench_cdp`, `bench_doctor`, `bench_gc`, plus CUA with `bench`. Set `AGENT_BENCH_OWNER` if the harness id would be wrong.
 The hub's `tools/list` reads the static filtered catalog without `ensure` or
 starting a desktop/driver. Discovery is not proof that a bench is ready.
