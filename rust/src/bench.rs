@@ -1546,12 +1546,56 @@ pub(crate) fn cdp_targets_unless_mute(port: u16) -> Option<Value> {
     }
 }
 
+/// Run a short query and give up after `limit`. `None` means no answer in time or no start.
+/// Only for small outputs: the pipe is read after the command ends.
+pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether anything real is shown on the bench's screen, keeping the last answer while its X
+/// server does not reply (e.g. throttled by the bench memory limit). The views supervisor asks
+/// under its lock, so one frozen bench must not hold up requests about the others.
+pub fn has_visible_work(paths: &Paths, name: &str) -> bool {
+    static SEEN: Mutex<BTreeMap<String, (bool, Option<Instant>)>> = Mutex::new(BTreeMap::new());
+    let (last, frozen_at) = SEEN.lock().unwrap().get(name).copied().unwrap_or_default();
+    if frozen_at.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+        return last;
+    }
+    let seen = match visible_work(paths, name) {
+        Some(now) => (now, None),
+        None => (last, Some(Instant::now())),
+    };
+    SEEN.lock().unwrap().insert(name.to_string(), seen);
+    seen.0
+}
+
 /// Inspect the bench's actual X11 + Chromium surface to determine whether anything real
 /// (a non-standby web page or a non-Chromium GUI app/game) is currently shown on screen.
-/// Returns `false` for empty blue Openbox desktops and Chromium sitting only on `standby.html`.
-pub fn has_visible_work(paths: &Paths, name: &str) -> bool {
+/// `false` for empty blue Openbox desktops and Chromium sitting only on `standby.html`;
+/// `None` when the X server did not answer in time.
+fn visible_work(paths: &Paths, name: &str) -> Option<bool> {
+    const X_REPLY: Duration = Duration::from_millis(400);
     let Ok(sess) = read_session_json(paths, name) else {
-        return false;
+        return Some(false);
     };
 
     // Fast path: check Chromium CDP `/json/list` over loopback (~0.3ms).
@@ -1560,61 +1604,48 @@ pub fn has_visible_work(paths: &Paths, name: &str) -> bool {
         && let Some(targets) = cdp_targets_unless_mute(port)
     {
         if cdp_targets_have_active_page(&targets) {
-            return true;
+            return Some(true);
         }
         cdp_all_idle = true;
     }
 
     // Check X11 top-level windows inside the bench's Xvnc display.
     let Some(disp) = sess.get("display").and_then(|v| v.as_str()) else {
-        return false;
+        return Some(false);
     };
     let auth = paths.bench_runtime(name).join("Xauthority");
-    let Ok(root_out) = Command::new("xprop")
-        .args(["-root", "_NET_CLIENT_LIST"])
-        .env("DISPLAY", disp)
-        .env("XAUTHORITY", &auth)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return false;
+    let xprop = |args: &[&str]| {
+        let mut cmd = Command::new("xprop");
+        cmd.args(args).env("DISPLAY", disp).env("XAUTHORITY", &auth);
+        output_within(&mut cmd, X_REPLY)
     };
+    let root_out = xprop(&["-root", "_NET_CLIENT_LIST"])?;
     if !root_out.status.success() {
-        return false;
+        return Some(false);
     }
     let window_ids = parse_xprop_client_list(&String::from_utf8_lossy(&root_out.stdout));
     if window_ids.is_empty() {
-        return false;
+        return Some(false);
     }
 
     for wid in window_ids {
-        let Ok(out) = Command::new("xprop")
-            .args(["-id", &wid, "WM_CLASS", "_NET_WM_NAME", "WM_NAME"])
-            .env("DISPLAY", disp)
-            .env("XAUTHORITY", &auth)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
+        let out = xprop(&["-id", &wid, "WM_CLASS", "_NET_WM_NAME", "WM_NAME"])?;
         if !out.status.success() {
             continue;
         }
         let text = String::from_utf8_lossy(&out.stdout);
         if !is_chromium_wm_class(&text) {
             // Non-Chromium app (game, Electron, Tauri, terminal, native GUI) is on screen!
-            return true;
+            return Some(true);
         }
         if !cdp_all_idle
             && extract_xprop_title(&text).is_some_and(|title| !is_standby_window_title(&title))
         {
-            return true;
+            return Some(true);
         }
     }
 
-    false
+    Some(false)
 }
 
 /// Generate a calm dark standby HTML page for a bench (matching Openbox `#101b29` / Omarchy dark theme)
