@@ -986,6 +986,24 @@ fn a_shared_bench_runs_window_tools_and_nothing_else() {
 }
 
 #[test]
+fn a_shared_bench_may_reopen_its_own_browser_only() {
+    use crate::shared::is_own_browser;
+    let argv = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    let profile = std::path::Path::new("/b/cofre/chromium");
+    assert!(is_own_browser(&argv("chromium --x --user-data-dir=/b/cofre/chromium about:blank"), profile));
+    for other in [
+        "chromium about:blank",
+        "chromium --user-data-dir=/tmp/x",
+        "chromium --headless --user-data-dir=/b/cofre/chromium",
+        "chromium --user-data-dir=/b/cofre/chromium --user-data-dir=/tmp/x",
+        "/tmp/chromium --user-data-dir=/b/cofre/chromium",
+        "node --user-data-dir=/b/cofre/chromium",
+    ] {
+        assert!(!is_own_browser(&argv(other), profile), "{other}");
+    }
+}
+
+#[test]
 fn the_turn_belongs_to_one_agent_until_it_lapses() {
     use crate::shared::claim;
     let first = claim(None, "claude:1", "click", 100.0).unwrap();

@@ -70,6 +70,18 @@ pub fn refuse_program(name: &str, argv: &[String]) -> Result<()> {
     )
 }
 
+/// The bench's own browser on its own profile: without this exception a shared
+/// bench can never reopen Chromium after a restart.
+pub fn is_own_browser(argv: &[String], profile: &Path) -> bool {
+    let program = argv.first().and_then(|p| base_name(p));
+    let own_dir = format!("--user-data-dir={}", profile.display());
+    let mut dirs = argv.iter().filter(|a| a.starts_with("--user-data-dir"));
+    matches!(program, Some("chromium" | "chromium-browser" | "google-chrome-stable"))
+        && dirs.next() == Some(&own_dir)
+        && dirs.next().is_none()
+        && !argv.iter().any(|a| a.starts_with("--headless"))
+}
+
 /// Whether a window tool changes the screen others are using, not just reads it.
 pub fn changes_screen(argv: &[String]) -> bool {
     let Some(tool) = argv.first().and_then(|p| base_name(p)) else { return false };

@@ -678,7 +678,10 @@ async fn process_serve_req(
             if argv.is_empty() {
                 return json!({ "error": "argv inválido" });
             }
-            if let Err(e) = crate::shared::refuse_program(&bench_name, &argv) {
+            let profile = shared.lock().unwrap().state_dir.join("chromium");
+            if !crate::shared::is_own_browser(&argv, &profile)
+                && let Err(e) = crate::shared::refuse_program(&bench_name, &argv)
+            {
                 return json!({ "error": e.to_string() });
             }
             let cwd = req
