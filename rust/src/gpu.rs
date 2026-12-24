@@ -11,9 +11,12 @@ const INTEGRATED_VRAM_MAX: u64 = 4 << 30;
 const GLVND_MESA: &str = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
 const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
 
-/// Host session variables that force NVIDIA for every Chromium process.
+/// Host session variables that force NVIDIA for every process in the bench.
 pub const NVIDIA_ENV_KEYS: &[&str] = &[
     "NVD_BACKEND",
+    "LIBVA_DRIVER_NAME",
+    "VK_DRIVER_FILES",
+    "VK_ICD_FILENAMES",
     "VK_LOADER_DRIVERS_DISABLE",
     "__GL_SHADER_DISK_CACHE",
     "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP",
@@ -103,7 +106,8 @@ fn driver_for_node(dev_node: &Path) -> Option<String> {
     Some(link.file_name()?.to_string_lossy().into_owned())
 }
 
-/// Apply integrated GPU environment variables to Chromium so it never touches the RTX 4070.
+/// Integrated GPU environment for everything that draws in a bench. Xvnc draws on the integrated GPU
+/// and aborts when a client hands it a buffer from another card, taking the whole bench down.
 pub fn chromium_gpu_env(target: &RenderTarget) -> BTreeMap<String, String> {
     let mut env_map = BTreeMap::new();
     if target.render_node.is_empty() {
@@ -130,13 +134,20 @@ pub fn chromium_gpu_env(target: &RenderTarget) -> BTreeMap<String, String> {
 
 fn find_vulkan_icd(prefix: &str) -> Option<String> {
     let entries = fs::read_dir(VULKAN_ICD_DIR).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(prefix) && name.ends_with(".json") && name.contains("x86_64") {
-            return Some(entry.path().to_string_lossy().into_owned());
-        }
-    }
-    None
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    pick_vulkan_icd(&names, prefix).map(|n| format!("{VULKAN_ICD_DIR}/{n}"))
+}
+
+/// Mesa ships `radeon_icd.json`; older packages ship `radeon_icd.x86_64.json` beside the 32-bit one.
+fn pick_vulkan_icd<'a>(names: &'a [String], prefix: &str) -> Option<&'a String> {
+    let plain = format!("{prefix}.json");
+    names
+        .iter()
+        .find(|n| n.starts_with(prefix) && n.ends_with(".json") && n.contains("x86_64"))
+        .or_else(|| names.iter().find(|n| **n == plain))
 }
 
 /// Free VRAM in MiB: checks NVIDIA discrete GPU first (`nvidia-smi`), then falls back to AMD sysfs.
@@ -170,4 +181,25 @@ pub fn free_vram_mib() -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vulkan_icd_accepts_both_mesa_names() {
+        let new = vec!["nvidia_icd.json".to_string(), "radeon_icd.json".to_string()];
+        assert_eq!(pick_vulkan_icd(&new, "radeon_icd").unwrap(), "radeon_icd.json");
+        let old = vec!["radeon_icd.i686.json".to_string(), "radeon_icd.x86_64.json".to_string()];
+        assert_eq!(pick_vulkan_icd(&old, "radeon_icd").unwrap(), "radeon_icd.x86_64.json");
+        assert!(pick_vulkan_icd(&new, "intel_icd").is_none());
+    }
+
+    #[test]
+    fn bench_drops_the_host_choice_of_card() {
+        for key in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVA_DRIVER_NAME"] {
+            assert!(NVIDIA_ENV_KEYS.contains(&key));
+        }
+    }
 }

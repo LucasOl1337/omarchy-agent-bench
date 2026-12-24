@@ -118,6 +118,7 @@ pub fn boot(paths: &Paths, cfg: &BenchConfig, name: &str) -> Result<()> {
     for key in NVIDIA_ENV_KEYS {
         cmd.env_remove(key);
     }
+    cmd.envs(chromium_gpu_env(&render));
     if let Some(sc) = scale {
         cmd.env("AGENT_BENCH_BROWSER_SCALE", sc.to_string());
     }

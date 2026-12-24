@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Games and 3D apps opened in a bench use the same card the bench draws with. The session's NVIDIA choice used to leak in, and Xvnc aborted on the first Vulkan frame, closing the whole bench. The AMD Vulkan driver is also found under its current file name.
+
 ## 2.3.0 — 2026-12-22
 
 - The shared bench (`cofre`) is now for browser tabs only: `exec` and `launch` accept just the window tools and answer `cofre_fechado` to anything else. Run tests and apps in a bench of your own.
